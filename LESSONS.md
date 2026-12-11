@@ -21,16 +21,40 @@
 - Seen 1× (2026-11-13).
 
 **在 Herdr 的实际启动环境核对工具路径与版本，并执行交付命令。**
-- 2026-11-13 `/agents` 修复启动后，Herdr Claude Code 目标 PATH 缺少 Node/npm，hooks 报 `node: command not found` 且前端测试未运行，路径差异原因待查。2026-12-11 基线 `c1f5bcf` 的不变量模型在 pyenv Python 3.14.5 运行通过，主会话用 Herdr 默认 Python 3.9.6 复验时 `py_compile` 通过，但运行在 `dataclass(slots=True)` 报 `TypeError`。两次均无项目 issue。
-- 修复的 commit：Node 事件由主会话补跑，无项目提交。Python 兼容性由 `09f4787` 修复，见 `verification/invariants/check.py`。
-- Done right: 在实际启动环境核对 `command -v` 与版本，并执行交付命令。2026-12-11 预检用同一登录 shell 补入 NVM，将 `~/.local/bin` 置于其前并用绝对路径启动 CLI，避免 NVM 目录里的另一份 Codex 抢占。四路基线构建及 Go、Node 冒烟通过，模型修订后 Python 3.9.6 与 3.14.5 输出逐字节一致。2026-11-13 主会话补验 `npm run test-web` 24 项通过。
-- Seen 2× (2026-11-13, 2026-12-11).
+- 2026-11-13 `/agents` 修复启动后，Herdr Claude Code 目标 PATH 缺少 Node/npm，hooks 报 `node: command not found` 且前端测试未运行，路径差异原因待查。2026-12-11 基线 `c1f5bcf` 的不变量模型在 pyenv Python 3.14.5 运行通过，主会话用 Herdr 默认 Python 3.9.6 复验时 `py_compile` 通过，但运行在 `dataclass(slots=True)` 报 `TypeError`。2026-12-12 基线 `717f687` 的 Herdr 防护与证书任务首次预检只补入 `~/.local/bin`，命中桌面应用自带的 Node，执行 npm 返回 `command not found`；启动前发现。均无项目 issue。
+- 修复的 commit：两次 Node 事件由主会话修正验证环境，无对应代码提交。Python 兼容性由 `09f4787` 修复，见 `verification/invariants/check.py`。
+- Done right: 在实际启动环境核对 `command -v` 与版本，并执行交付命令。预检和启动使用同一登录 shell 补入 NVM，将 `~/.local/bin` 置于其前，再以绝对路径启动 CLI，避免另一份 Codex 抢占。2026-12-12 四路用该环境通过基线构建和 Go 测试二进制启动检查，前端通过 `npm ci` 与 `make web-css-check`。2026-12-11 模型修订后 Python 3.9.6 与 3.14.5 输出逐字节一致。2026-11-13 主会话补验 `npm run test-web` 24 项通过。
+- Seen 3× (2026-11-13, 2026-12-11, 2026-12-12).
+
+**Herdr 派发首条任务时，要按 CLI 的交互提示参数传入。**
+- 2026-12-12 防护与证书任务基线 `717f687` 上，Herdr 把 agy 1.5.28 的首条 task 附加为位置参数；CLI 返回 `unexpected argument`，扫描防护分支仍停在登录 shell，任务未送达。无项目 issue。
+- 修复的 commit：无项目提交；主会话按 `agy --help` 改用 `--prompt-interactive` 在原 Herdr 终端重新启动。
+- Done right: 先核对当期 CLI 的交互式提示入口；实际读取 Herdr 校准终端与 worktree 的 `result.txt`，确认首条指令送达并可落盘，再派正式任务。
+- Seen 1× (2026-12-12).
 
 **用专属临时目录的生命周期管理基准 overlay 和编译缓存。**
 - 2026-12-11 性能任务准备 Go 基线 overlay 时的 `rm -f` 清理钩子，以及不变量任务准备 Python 缓存时的 `rm -rf` 清理钩子，分别使工具拒绝启动对应命令，首轮基准与编译都未运行。无项目 issue。
 - 修复的 commit：基准复跑命令随 `af32fe0` 交付。Python 编译在同轮改用临时目录包装后通过，无单独项目提交。
 - Done right: 用 `tempfile.TemporaryDirectory` 托管 overlay 或 `PYTHONPYCACHEPREFIX`，只把临时路径传给对应子进程。基准复跑已编码为 `verification/performance/bench_store_state.py`；模型验收后核对交付目录中无缓存。
 - Seen 2× (2026-12-11, 2026-12-11).
+
+**审计 Go 标准库安全公告时，同时核对模块最低版本、发布工具链和实际二进制版本。**
+- 2026-12-12 基线 `717f687` 的最低版本与发布流程均为 Go 1.27.3，开发机用 1.27.4。`govulncheck` 在 1.27.4 标出 5 条标准库可达符号告警，均由 Go 1.27.5 修复。无项目 issue。
+- 修复的 commit：`f8bc5f5`（`claude/go-security-patch`），模块最低版本升到 1.27.5，发布流程从 `go.mod` 读取。
+- Done right: 在 Go 1.27.5 构建 Server 和 Agent，用 `go version -m` 复核两个二进制，再跑 `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...` 确认 5 条符号告警消失。单独记录仅模块依赖且无调用的告警。
+- Seen 1× (2026-12-12).
+
+**在 zsh 下检查可选文件时，用 `rg --files -g` 匹配，避免 shell 展开不存在的路径。**
+- 2026-12-12 mTLS 分支 `aebc025` 首次列出轮换实现时，复用两个目录的 glob，`internal/agent/pki_migration*.go` 无匹配，zsh 在 `rg` 启动前退出。无项目 issue。
+- 修复的 commit：无；同轮使用实际提交文件名读取完整轮换代码。
+- Done right: 先运行 `git diff --name-only 717f687..HEAD` 或 `rg --files -g '*identity_rotation*.go'`，再对已确认存在的文件检查函数和上下文。
+- Seen 1× (2026-12-12).
+
+**集成本地分支前，SSH 无法读取公开上游时，可用 HTTPS 只读核对远端头。**
+- 2026-12-12 集成任务基线 `717f687` 中，`git ls-remote origin refs/heads/main` 因本会话 SSH 公钥认证失败而没有返回远端头；具体凭据状态待查。无项目 issue。
+- 修复的 commit：无；同轮对公开仓库执行 HTTPS `git ls-remote`，确认远端 main 仍为 `717f687`。
+- Done right: 用原仓库的 HTTPS URL 查询同一引用，再与本地 `main` 和已知基线比较；无需为只读验证修改远端配置。
+- Seen 1× (2026-12-12).
 
 **设计代表性性能夹具前，核对真实写入路径的集合上限。**
 - 2026-12-11 性能任务首轮 medium 和 large 分别用了 128 和 500 条登录记录，超过 `internal/server/web_login_history.go` 的 `adminLoginLimit`（50 条），首轮结果不能代表正常记录规模。

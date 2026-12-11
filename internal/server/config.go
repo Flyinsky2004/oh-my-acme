@@ -20,4 +20,12 @@ type Config struct {
 	BaseURL string `json:"base_url,omitempty"`
 	// TrustedProxies is a list of IP addresses allowed to set X-Forwarded-*.
 	TrustedProxies []string `json:"trusted_proxies,omitempty"`
+
+	// ScanProtectionDisabled turns off passive HTTP scan logging and temporary
+	// IP blocking on the Web and control entrypoints when set to true.
+	ScanProtectionDisabled bool `json:"scan_protection_disabled,omitempty"`
+	// ScanExemptCIDRs lists IP addresses or CIDRs exempted from passive scan
+	// scoring and temporary banning (for example, static management hosts or
+	// internal health probes). Invalid entries are ignored.
+	ScanExemptCIDRs []string `json:"scan_exempt_cidrs,omitempty"`
 }

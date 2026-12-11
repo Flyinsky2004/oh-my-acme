@@ -108,8 +108,8 @@ func run(ctx context.Context, configPath string, log *slog.Logger) error {
 	defer stopSignals()
 
 	errs := make(chan error, 2)
-	go func() { errs <- srv.ListenAndServeWeb(web.Handler()) }()
-	go func() { errs <- srv.ListenAndServeControl(srv.ControlHandler()) }()
+	go func() { errs <- srv.ListenAndServeWeb(srv.WrapWebHandler(web.Handler())) }()
+	go func() { errs <- srv.ListenAndServeControl(srv.WrapControlHandler(srv.ControlHandler())) }()
 
 	log.Info("oh-my-acme server started",
 		"web", fmt.Sprintf("%s:%d", cfg.WebListen, cfg.WebPort),

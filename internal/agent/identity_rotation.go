@@ -173,6 +173,7 @@ func (a *Agent) handleIdentityRotation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Context().Err() != nil || !time.Now().Before(deadline) {
+		http.Error(w, "identity rotation request timed out", http.StatusRequestTimeout)
 		return
 	}
 	bundle := append(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: next.Leaf.Raw}), pending.keyPEM...)

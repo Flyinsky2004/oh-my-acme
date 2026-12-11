@@ -45,6 +45,68 @@ func TestFreshPKIUsesP384(t *testing.T) {
 	}
 }
 
+func TestIdentityMaintenanceStopsWithSchedulerOrServer(t *testing.T) {
+	for _, source := range []string{"scheduler", "server shutdown"} {
+		t.Run(source, func(t *testing.T) {
+			srv, st, _ := newControlTestServer(t)
+			srv.ctx, srv.cancel = context.WithCancel(context.Background())
+			defer srv.cancel()
+			schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
+			defer cancelScheduler()
+			testCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			started, stopped := make(chan struct{}), make(chan struct{})
+			endpoint := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				close(started)
+				select {
+				case <-r.Context().Done():
+					close(stopped)
+				case <-testCtx.Done():
+				}
+			}))
+			t.Cleanup(endpoint.Close)
+			srv.cliTLSCfg = endpoint.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+			host, portText, err := net.SplitHostPort(endpoint.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			port, err := strconv.Atoi(portText)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := st.Update(func(state *domain.State) error {
+				state.Agents["agent"] = &domain.Agent{
+					ID: "agent", Address: host, Port: port, Status: domain.AgentRegistered,
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			go srv.Scheduler(schedulerCtx, time.Hour, srv.log)
+			select {
+			case <-started:
+			case <-testCtx.Done():
+				t.Fatal("maintenance did not start its health probe")
+			}
+			if source == "scheduler" {
+				cancelScheduler()
+			} else if err := srv.Shutdown(testCtx); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-stopped:
+			case <-testCtx.Done():
+				t.Fatal("cancellation did not reach the maintenance probe")
+			}
+			if err := srv.Shutdown(testCtx); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestP384IdentityMigrationWithLegacyPKI(t *testing.T) {
 	srv, st, _ := newControlTestServer(t)
 	ip := net.ParseIP("127.0.0.1")

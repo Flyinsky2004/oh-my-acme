@@ -121,3 +121,21 @@
 - 修复的 commit：随本轮 P-384 迁移提交。
 - Done right: 安装时从已验证的 DER 使用 `pem.EncodeToMemory` 写出规范证书块，再拼接本地私钥。`TestP384IdentityMigrationWithLegacyPKI` 刻意去掉传入证书 PEM 的末尾换行，并检查重启加载同一张证书。
 - Seen 1× (2026-12-12).
+
+**首次发布 PKI 时，要能从只发布私钥的状态继续，并保留已经发布的证书。**
+- `aebc025` 用 `O_EXCL` 分别写入 CA 和两类 Server 叶身份。2026-12-12 验收发现，写完私钥后中断，重启会被 CA 缺失检查或私钥已存在的错误阻断。无项目 issue。
+- 修复的 commit：同一验收修复提交。
+- Done right: 从同目录发布完整 PEM，复用已发布的有效私钥，并以匹配证书的发布为完成标志。`TestPKIResumesAfterPublishingInitialKey` 重建三种只落盘私钥的状态。`TestPKIConcurrentStartupUsesOnePublishedGeneration` 和 `TestPKIRejectsMissingTrustAnchorAndMismatchedIdentity` 分别覆盖竞争与保护已有材料。本轮仅编译测试源码。
+- Seen 1× (2026-12-12).
+
+**定时任务新增的后台轮询应参与 Server 的关闭等待，并尊重调用方的取消。**
+- `aebc025` 在 Scheduler 中直接启动 Agent 身份维护 goroutine。2026-12-12 验收发现 `Server.Shutdown` 的等待组没有跟踪它，且独立的 Scheduler 上下文不能接收 Server 的关闭信号。无项目 issue。
+- 修复的 commit：同一验收修复提交。
+- Done right: 通过 `Server.Go` 启动维护，给 Scheduler 派生上下文接入 Server 的取消。`TestIdentityMaintenanceStopsWithSchedulerOrServer` 覆盖两种取消来源。本轮仅编译测试源码。
+- Seen 1× (2026-12-12).
+
+**HTTP 处理器在超时分支退出时，应显式写出失败状态。**
+- `aebc025` 的 Agent 轮换处理器在持久化前检测到请求已取消或超时时直接返回。2026-12-12 验收发现 net/http 会在尚未写响应时默认采用 200。无项目 issue。
+- 修复的 commit：同一验收修复提交。
+- Done right: `handleIdentityRotation` 写出 HTTP 408 后退出。`TestCanceledIdentityInstallReturnsRequestTimeout` 验证已取消的安装请求不写入文件且保留原身份。本轮仅编译测试源码。
+- Seen 1× (2026-12-12).

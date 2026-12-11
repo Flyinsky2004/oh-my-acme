@@ -1,7 +1,11 @@
 package server
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -46,21 +50,24 @@ func EnsurePKI(pkiDir string) (*pki.CA, *pki.KeyPair, *pki.KeyPair, error) {
 		return nil, nil, nil, err
 	}
 
-	srvID, err := loadOrCreateIdentity(f.srvCert, f.srvKey, func() (*pki.KeyPair, error) {
+	srvID, err := loadOrCreateIdentity(f.srvCert, f.srvKey, func(key *ecdsa.PrivateKey) (*pki.KeyPair, error) {
 		ips, err := serverIPs()
 		if err != nil {
 			return nil, err
 		}
-		return ca.SignServerIdentity(ips)
+		return ca.SignServerIdentityWithKey(ips, key)
 	})
 	if err != nil {
 		return nil, nil, nil, err
 	}
 
-	cliID, err := loadOrCreateIdentity(f.cliCert, f.cliKey, func() (*pki.KeyPair, error) {
-		return ca.SignServerClientIdentity()
-	})
+	cliID, err := loadOrCreateIdentity(f.cliCert, f.cliKey, ca.SignServerClientIdentityWithKey)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+	// The complete canonical pairs may have been linked by another
+	// initializer. Make their directory entries durable before serving.
+	if err := syncPKIPath(pkiDir); err != nil {
 		return nil, nil, nil, err
 	}
 	if pki.ECDSACurveName(srvID.Cert.PublicKey) == "P-384" && pki.ECDSACurveName(cliID.Cert.PublicKey) == "P-384" {
@@ -157,66 +164,159 @@ func loadMigratedServerIdentity(dir, name string, ca *pki.CA, previous *pki.KeyP
 }
 
 func loadOrCreateCA(f pkiFiles) (*pki.CA, error) {
-	caCert, err := os.ReadFile(f.caCert)
-	if err == nil {
-		caKey, kerr := os.ReadFile(f.caKey)
-		if kerr != nil {
-			return nil, fmt.Errorf("ca key missing: %w", kerr)
-		}
-		cert, cerr := pki.ParseCACert(caCert)
-		if cerr != nil {
-			return nil, cerr
-		}
-		key, kerr := pki.ParseCAKey(caKey)
-		if kerr != nil {
-			return nil, kerr
-		}
-		if !cert.IsCA || !key.PublicKey.Equal(cert.PublicKey) {
-			return nil, errors.New("CA certificate does not match a usable CA key")
-		}
-		return &pki.CA{Cert: cert, Key: key}, nil
-	}
-	if !os.IsNotExist(err) {
+	if _, err := os.Lstat(f.caCert); err == nil {
+		return loadCA(f)
+	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
+
+	// Nothing can issue a server identity until the CA certificate is
+	// committed. A bare key can resume initialization; dependent material
+	// means the original trust anchor must be restored.
 	generation := filepath.Join(filepath.Dir(f.caCert), p384IdentityDir)
-	for _, path := range []string{f.caKey, f.srvCert, f.srvKey, f.cliCert, f.cliKey, generation} {
+	for _, path := range []string{f.srvCert, f.srvKey, f.cliCert, f.cliKey, generation} {
 		if _, err := os.Lstat(path); err == nil {
+			// A concurrent startup may have committed the CA and started
+			// issuing identities after the first check.
+			if _, err := os.Lstat(f.caCert); err == nil {
+				return loadCA(f)
+			} else if !os.IsNotExist(err) {
+				return nil, err
+			}
 			return nil, fmt.Errorf("CA certificate is missing while %s exists; restore the original CA", path)
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
 	}
-	ca, err := pki.NewCA("oh-my-acme-ca")
+	key, err := loadOrCreatePKIKey(f.caKey)
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFileMode(f.caKey, ca.EncodeKey(), 0o600); err != nil {
+	ca, err := pki.SelfSignCA("oh-my-acme-ca", key)
+	if err != nil {
 		return nil, err
 	}
-	if err := writeFileMode(f.caCert, ca.EncodeCA(), 0o644); err != nil {
+	if err := publishPKIFile(f.caCert, ca.EncodeCA(), 0o644); err != nil {
 		return nil, err
 	}
-	return ca, nil
+	return loadCA(f)
 }
 
-func loadOrCreateIdentity(certPath, keyPath string, makePair func() (*pki.KeyPair, error)) (*pki.KeyPair, error) {
+func loadCA(f pkiFiles) (*pki.CA, error) {
+	certPEM, err := os.ReadFile(f.caCert)
+	if err != nil {
+		return nil, err
+	}
+	cert, err := pki.ParseCACert(certPEM)
+	if err != nil {
+		return nil, err
+	}
+	keyPEM, err := os.ReadFile(f.caKey)
+	if err != nil {
+		return nil, fmt.Errorf("read CA key: %w", err)
+	}
+	key, err := pki.ParseCAKey(keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	if !cert.IsCA || !key.PublicKey.Equal(cert.PublicKey) {
+		return nil, errors.New("CA certificate does not match a usable CA key")
+	}
+	return &pki.CA{Cert: cert, Key: key}, nil
+}
+
+func loadOrCreateIdentity(certPath, keyPath string, sign func(*ecdsa.PrivateKey) (*pki.KeyPair, error)) (*pki.KeyPair, error) {
 	if _, err := os.Lstat(certPath); err == nil {
 		return loadIdentity(certPath, keyPath)
 	} else if !os.IsNotExist(err) {
 		return nil, err
 	}
-	kp, err := makePair()
+	key, err := loadOrCreatePKIKey(keyPath)
 	if err != nil {
 		return nil, err
 	}
-	if err := writeFileMode(keyPath, kp.KeyPEM, 0o600); err != nil {
+	kp, err := sign(key)
+	if err != nil {
 		return nil, err
 	}
-	if err := writeFileMode(certPath, kp.CertPEM, 0o644); err != nil {
+	if err := publishPKIFile(certPath, kp.CertPEM, 0o644); err != nil {
 		return nil, err
 	}
-	return kp, nil
+	return loadIdentity(certPath, keyPath)
+}
+
+// A certificate is the pair's commit point. Persist and read back the key
+// before signing so a restart or a concurrent initializer uses the same key.
+func loadOrCreatePKIKey(path string) (*ecdsa.PrivateKey, error) {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if err != nil {
+			return nil, err
+		}
+		der, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			return nil, err
+		}
+		keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})
+		if err := publishPKIFile(path, keyPEM, 0o600); err != nil {
+			return nil, err
+		}
+	} else if err != nil {
+		return nil, err
+	}
+	keyPEM, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := pki.ParseCAKey(keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("cannot resume PKI initialization with %s: %w", path, err)
+	}
+	// The key may have been written by an older binary, or linked by
+	// another startup that has yet to sync the directory.
+	if err := syncPKIPath(path); err != nil {
+		return nil, err
+	}
+	if err := syncPKIPath(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	return key, nil
+}
+
+// Link a synced same-directory temporary file into the live slot. Link fails
+// if that name already exists, so concurrent callers can reload the winner.
+func publishPKIFile(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".init-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	defer tmp.Close()
+	if err := tmp.Chmod(mode); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Link(tmp.Name(), path); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return syncPKIPath(dir)
+}
+
+func syncPKIPath(path string) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(file.Sync(), file.Close())
 }
 
 func loadIdentity(certPath, keyPath string) (*pki.KeyPair, error) {

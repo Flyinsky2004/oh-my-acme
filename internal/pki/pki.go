@@ -83,6 +83,12 @@ func NewCA(commonName string) (*CA, error) {
 	if err != nil {
 		return nil, err
 	}
+	return SelfSignCA(commonName, key)
+}
+
+// SelfSignCA creates the initial CA certificate for a persisted private key.
+// Once published, the original certificate is needed to restore that CA.
+func SelfSignCA(commonName string, key *ecdsa.PrivateKey) (*CA, error) {
 	serial, err := newSerial()
 	if err != nil {
 		return nil, err
@@ -146,29 +152,43 @@ func newIdentityTemplate(cn string, dnsNames []string, ips []net.IP, extKeyUsage
 // SignServerIdentity issues the server's TLS identity used on the control
 // port, including localhost and the given server IP(s) as SANs.
 func (ca *CA) SignServerIdentity(serverIPs []net.IP) (*KeyPair, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return ca.SignServerIdentityWithKey(serverIPs, key)
+}
+
+// SignServerIdentityWithKey issues a control identity for a persisted key.
+func (ca *CA) SignServerIdentityWithKey(serverIPs []net.IP, key *ecdsa.PrivateKey) (*KeyPair, error) {
 	dns := []string{"localhost"}
 	tmpl, err := newIdentityTemplate("oh-my-acme-server", dns, serverIPs, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
 	if err != nil {
 		return nil, err
 	}
-	return ca.signNewKey(tmpl)
+	return ca.signIdentity(tmpl, key)
 }
 
 // SignServerClientIdentity issues the client certificate the server presents
 // when it connects (via mTLS) to agents. Purpose is ClientAuth.
 func (ca *CA) SignServerClientIdentity() (*KeyPair, error) {
-	tmpl, err := newIdentityTemplate("oh-my-acme-server-push", nil, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
-	if err != nil {
-		return nil, err
-	}
-	return ca.signNewKey(tmpl)
-}
-
-func (ca *CA) signNewKey(tmpl *x509.Certificate) (*KeyPair, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
+	return ca.SignServerClientIdentityWithKey(key)
+}
+
+// SignServerClientIdentityWithKey issues a push identity for a persisted key.
+func (ca *CA) SignServerClientIdentityWithKey(key *ecdsa.PrivateKey) (*KeyPair, error) {
+	tmpl, err := newIdentityTemplate("oh-my-acme-server-push", nil, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	if err != nil {
+		return nil, err
+	}
+	return ca.signIdentity(tmpl, key)
+}
+
+func (ca *CA) signIdentity(tmpl *x509.Certificate, key *ecdsa.PrivateKey) (*KeyPair, error) {
 	cert, err := ca.sign(tmpl, &key.PublicKey)
 	if err != nil {
 		return nil, err
@@ -298,7 +318,11 @@ func (ca *CA) ReissueServerIdentity(previous *x509.Certificate, usage x509.ExtKe
 	if err != nil {
 		return nil, err
 	}
-	return ca.signNewKey(tmpl)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	return ca.signIdentity(tmpl, key)
 }
 
 func reissueTemplate(previous *x509.Certificate, usage x509.ExtKeyUsage) (*x509.Certificate, error) {

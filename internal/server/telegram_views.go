@@ -13,10 +13,6 @@ func telegramOnboardingText(chatID int64) string {
 	return fmt.Sprintf("当前 Telegram 用户 ID：%d\n请在 Web 设置中保存该值，然后再次发送 /start。", chatID)
 }
 
-func telegramOverviewText(state domain.State) string {
-	return formatTelegramOverview(state)
-}
-
 func formatTelegramOverview(state domain.State) string {
 	issued := 0
 	failures := make([]string, 0)
@@ -39,10 +35,6 @@ func formatTelegramOverview(state domain.State) string {
 	return text
 }
 
-func telegramCertificateText(cert *domain.Certificate) string {
-	return formatTelegramCertificate(cert)
-}
-
 func formatTelegramCertificate(cert *domain.Certificate) string {
 	if cert == nil {
 		return "未找到证书。"
@@ -57,10 +49,6 @@ func formatTelegramCertificate(cert *domain.Certificate) string {
 		text += "\n最近错误：" + cert.LastError
 	}
 	return text
-}
-
-func telegramAgentText(agent *domain.Agent) string {
-	return formatTelegramAgent(agent)
 }
 
 func formatTelegramAgent(agent *domain.Agent) string {

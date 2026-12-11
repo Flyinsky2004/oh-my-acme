@@ -306,7 +306,7 @@ func (t *TelegramController) handleCallback(ctx context.Context, b *bot.Bot, cha
 		t.clearDraft(chatID)
 		t.send(ctx, b, chatID, "oh-my-acme 管理菜单", telegramMainMenu())
 	case "tg:overview":
-		t.send(ctx, b, chatID, telegramOverviewText(t.srv.st.State()), telegramHomeButton())
+		t.send(ctx, b, chatID, formatTelegramOverview(t.srv.st.State()), telegramHomeButton())
 	case "tg:certs":
 		t.showCertificates(ctx, b, chatID)
 	case "tg:cert-new":
@@ -394,7 +394,7 @@ func (t *TelegramController) showCertificate(ctx context.Context, b *bot.Bot, ch
 		telegramRow(telegramButton("删除证书", "tg:del-cert:"+cert.ID)),
 		telegramRow(telegramButton("返回证书列表", "tg:certs")),
 	}
-	t.send(ctx, b, chatID, telegramCertificateText(cert), telegramKeyboard(rows))
+	t.send(ctx, b, chatID, formatTelegramCertificate(cert), telegramKeyboard(rows))
 }
 
 func (t *TelegramController) confirmCertificateAction(ctx context.Context, b *bot.Bot, chatID int64, certID, action string) {
@@ -807,7 +807,7 @@ func (t *TelegramController) showAgent(ctx context.Context, b *bot.Bot, chatID i
 		telegramRow(telegramButton("删除 Agent", "tg:del-agent:"+agent.ID)),
 		telegramRow(telegramButton("返回 Agent 列表", "tg:agents")),
 	})
-	t.send(ctx, b, chatID, telegramAgentText(agent), markup)
+	t.send(ctx, b, chatID, formatTelegramAgent(agent), markup)
 }
 
 func (t *TelegramController) handleAgentName(ctx context.Context, b *bot.Bot, chatID int64, text string) {

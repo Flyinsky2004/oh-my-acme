@@ -40,12 +40,12 @@
 
 **审计 Go 标准库安全公告时，同时核对模块最低版本、发布工具链和实际二进制版本。**
 - 2026-12-12 基线 `717f687` 的最低版本与发布流程均为 Go 1.27.3，开发机用 1.27.4。`govulncheck` 在 1.27.4 标出 5 条标准库可达符号告警，均由 Go 1.27.5 修复。无项目 issue。
-- 修复的 commit：`f8bc5f5`（`claude/go-security-patch`），模块最低版本升到 1.27.5，发布流程从 `go.mod` 读取。
+- 修复的 commit：`4f27757`，模块最低版本升到 1.27.5，发布流程从 `go.mod` 读取。
 - Done right: 在 Go 1.27.5 构建 Server 和 Agent，用 `go version -m` 复核两个二进制，再跑 `go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...` 确认 5 条符号告警消失。单独记录仅模块依赖且无调用的告警。
 - Seen 1× (2026-12-12).
 
 **在 zsh 下检查可选文件时，用 `rg --files -g` 匹配，避免 shell 展开不存在的路径。**
-- 2026-12-12 mTLS 分支 `aebc025` 首次列出轮换实现时，复用两个目录的 glob，`internal/agent/pki_migration*.go` 无匹配，zsh 在 `rg` 启动前退出。无项目 issue。
+- 2026-12-12 mTLS 分支 `c392b5e` 首次列出轮换实现时，复用两个目录的 glob，`internal/agent/pki_migration*.go` 无匹配，zsh 在 `rg` 启动前退出。无项目 issue。
 - 修复的 commit：无；同轮使用实际提交文件名读取完整轮换代码。
 - Done right: 先运行 `git diff --name-only 717f687..HEAD` 或 `rg --files -g '*identity_rotation*.go'`，再对已确认存在的文件检查函数和上下文。
 - Seen 1× (2026-12-12).
@@ -118,36 +118,36 @@
 
 **把验证通过的 PEM 块写到同一个文件前，重新编码各块以保留分隔换行。**
 - 2026-12-12 P-384 Agent 迁移的未提交初稿直接把请求中的证书 PEM 拼到私钥前。证书块可以在文件末尾结束且没有换行，直接拼接会把两个 PEM 边界放在同一行，导致重启无法读取已切换的身份。由实现审阅发现，无项目 issue。
-- 修复的 commit：随本轮 P-384 迁移提交。
+- 修复的 commit：`c392b5e`。
 - Done right: 安装时从已验证的 DER 使用 `pem.EncodeToMemory` 写出规范证书块，再拼接本地私钥。`TestP384IdentityMigrationWithLegacyPKI` 刻意去掉传入证书 PEM 的末尾换行，并检查重启加载同一张证书。
 - Seen 1× (2026-12-12).
 
 **首次发布 PKI 时，要能从只发布私钥的状态继续，并保留已经发布的证书。**
-- `aebc025` 用 `O_EXCL` 分别写入 CA 和两类 Server 叶身份。2026-12-12 验收发现，写完私钥后中断，重启会被 CA 缺失检查或私钥已存在的错误阻断。无项目 issue。
-- 修复的 commit：同一验收修复提交。
+- `c392b5e` 用 `O_EXCL` 分别写入 CA 和两类 Server 叶身份。2026-12-12 验收发现，写完私钥后中断，重启会被 CA 缺失检查或私钥已存在的错误阻断。无项目 issue。
+- 修复的 commit：`7bf2769`。
 - Done right: 从同目录发布完整 PEM，复用已发布的有效私钥，并以匹配证书的发布为完成标志。`TestPKIResumesAfterPublishingInitialKey` 重建三种只落盘私钥的状态。`TestPKIConcurrentStartupUsesOnePublishedGeneration` 和 `TestPKIRejectsMissingTrustAnchorAndMismatchedIdentity` 分别覆盖竞争与保护已有材料。本轮仅编译测试源码。
 - Seen 1× (2026-12-12).
 
 **定时任务新增的后台轮询应参与 Server 的关闭等待，并尊重调用方的取消。**
-- `aebc025` 在 Scheduler 中直接启动 Agent 身份维护 goroutine。2026-12-12 验收发现 `Server.Shutdown` 的等待组没有跟踪它，且独立的 Scheduler 上下文不能接收 Server 的关闭信号。无项目 issue。
-- 修复的 commit：同一验收修复提交。
+- `c392b5e` 在 Scheduler 中直接启动 Agent 身份维护 goroutine。2026-12-12 验收发现 `Server.Shutdown` 的等待组没有跟踪它，且独立的 Scheduler 上下文不能接收 Server 的关闭信号。无项目 issue。
+- 修复的 commit：`7bf2769`。
 - Done right: 通过 `Server.Go` 启动维护，给 Scheduler 派生上下文接入 Server 的取消。`TestIdentityMaintenanceStopsWithSchedulerOrServer` 覆盖两种取消来源。本轮仅编译测试源码。
 - Seen 1× (2026-12-12).
 
 **HTTP 处理器在超时分支退出时，应显式写出失败状态。**
-- `aebc025` 的 Agent 轮换处理器在持久化前检测到请求已取消或超时时直接返回。2026-12-12 验收发现 net/http 会在尚未写响应时默认采用 200。无项目 issue。
-- 修复的 commit：同一验收修复提交。
+- `c392b5e` 的 Agent 轮换处理器在持久化前检测到请求已取消或超时时直接返回。2026-12-12 验收发现 net/http 会在尚未写响应时默认采用 200。无项目 issue。
+- 修复的 commit：`7bf2769`。
 - Done right: `handleIdentityRotation` 写出 HTTP 408 后退出。`TestCanceledIdentityInstallReturnsRequestTimeout` 验证已取消的安装请求不写入文件且保留原身份。本轮仅编译测试源码。
 - Seen 1× (2026-12-12).
 
 **命中高置信度前置扫描特征的请求，阈值前也必须立即拒绝，不得透传给业务 Handler。**
-- `fbb846a` 的 `ScanGuard.serveHTTP` 在前置扫描命中且未达阈值、来源不可封禁或状态表满时继续调用 `next.ServeHTTP`，导致明显扫描请求仍进入 Web 与控制端业务处理。无项目 issue。
-- 修复的 commit：`14c4a74`，对非显式豁免来源的高置信度前置扫描请求在阈值前、不可封禁来源及容量不足时立即返回通用 `404` 与基础安全头，达到阈值及封禁期返回 `429` 与 `Retry-After`，仅显式豁免来源与正常路径进入业务 Handler。
+- `995e77b` 的 `ScanGuard.serveHTTP` 在前置扫描命中且未达阈值、来源不可封禁或状态表满时继续调用 `next.ServeHTTP`，导致明显扫描请求仍进入 Web 与控制端业务处理。无项目 issue。
+- 修复的 commit：`3c7803a`，对非显式豁免来源的高置信度前置扫描请求在阈值前、不可封禁来源及容量不足时立即返回通用 `404` 与基础安全头，达到阈值及封禁期返回 `429` 与 `Retry-After`，仅显式豁免来源与正常路径进入业务 Handler。
 - Done right: 保持 `scan_exempt_cidrs` 与正常路由放行，其余命中高置信度前置扫描特征的请求在 `scanGuard.serveHTTP` 入口短路拒绝；由 `TestScanGuardWebTrustedProxyAndFallbackSafety`、`TestScanGuardNormalTrafficAndClassification` 和 `TestScanGuardBoundsSanitizedLogsAndConcurrency` 断言内部 Handler 未被调用且返回 `404` 或 `429`。
 - Seen 1× (2026-12-12).
 
 **有界扫描防护表满载未到期封禁项时，不得提前淘汰有效封禁，新源高置信探测仍须立即拒绝。**
-- `fbb846a` 的 `evictOneLocked` 在 `unbanned` 队列为空时会淘汰 `banned.Back()`，使大量新来源的探测洪峰可以提前驱逐仍在有效期内的封禁记录。无项目 issue。
-- 修复的 commit：`14c4a74`，容量满时仅清理过期项或淘汰最旧未封禁项；若全表均为未到期封禁则拒绝写入新源（记录 `ban_skipped=capacity_full`）并保留全部有效封禁，同时对新源高置信探测仍立即返回 `404`。
+- `995e77b` 的 `evictOneLocked` 在 `unbanned` 队列为空时会淘汰 `banned.Back()`，使大量新来源的探测洪峰可以提前驱逐仍在有效期内的封禁记录。无项目 issue。
+- 修复的 commit：`3c7803a`，容量满时仅清理过期项或淘汰最旧未封禁项；若全表均为未到期封禁则拒绝写入新源（记录 `ban_skipped=capacity_full`）并保留全部有效封禁，同时对新源高置信探测仍立即返回 `404`。
 - Done right: `recordSignal` 仅从 `unbanned.Back()` 回收槽位而不触碰未到期 `banned` 列表，`serveHTTP` 对未入表的高置信探测仍立即返回 `404`；由 `TestScanGuardBoundsSanitizedLogsAndConcurrency` 断言已生效封禁不被驱逐且溢出新源返回 `404`。
 - Seen 1× (2026-12-12).

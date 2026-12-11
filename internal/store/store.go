@@ -113,12 +113,13 @@ func (s *Store) load() error {
 	return nil
 }
 
-// State returns a deep snapshot of the current state. The application is
-// small and file-backed, so a JSON round trip is preferable to exposing map or
-// pointer aliases that could race with background issuance and HTMX polling.
+// State returns an independent, deep snapshot of the current state.
 func (s *Store) State() domain.State {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if snapshot, ok := cloneStateForRead(&s.state); ok {
+		return snapshot
+	}
 	snapshot, err := cloneState(&s.state)
 	if err != nil {
 		panic(fmt.Sprintf("clone state: %v", err))

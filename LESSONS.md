@@ -91,3 +91,9 @@
 - 修复的 commit：待定位。本轮交付模型和代码定位。
 - Done right: 传播收尾及结果写入错误，定义重试和重启恢复的所有权。分别覆盖签发终态写入失败、部署汇总写入失败、结果写入失败后汇总成功。
 - Seen 1× (2026-12-11).
+
+**在 zsh 下用 `$pipestatus` 或 `pipefail` 获取管道退出码，不能沿用 bash 的 `PIPESTATUS`。**
+- 2026-12-12 本路 govulncheck 审计首次运行把输出接 `tee` 后用 `${PIPESTATUS[0]}` 取退出码，zsh 展开为空，只能凭输出文本判断结果。无项目 issue。
+- 修复的 commit：无；同轮将输出重定向到文件后重跑并记录 `EXIT=0`。
+- Done right: 用 `go run ... > log 2>&1; echo "EXIT=$?"` 避免管道；必须用管道时取 zsh 的 `$pipestatus[1]` 或先 `set -o pipefail`。
+- Seen 1× (2026-12-12).

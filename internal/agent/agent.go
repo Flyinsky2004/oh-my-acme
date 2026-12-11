@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Flyinsky2004/oh-my-acme/internal/pki"
 	"github.com/Flyinsky2004/oh-my-acme/internal/protocol"
 	"github.com/Flyinsky2004/oh-my-acme/internal/updater"
 )
@@ -60,6 +61,7 @@ type Agent struct {
 	restartCh chan struct{}
 
 	deployMu sync.Mutex
+	identity identityRotation
 }
 
 // New builds an Agent, resolving the nginx/systemctl paths from a fixed
@@ -99,9 +101,18 @@ func resolveFirst(vals []string) string {
 // presented client certificate is signed by the internal CA and rejects
 // unauthenticated connections at the TLS layer.
 func (a *Agent) TLSConfig() (*tls.Config, error) {
+	a.identity.mu.Lock()
+	defer a.identity.mu.Unlock()
+
 	cert, err := tls.LoadX509KeyPair(a.cfg.CertFile, a.cfg.KeyFile)
 	if err != nil {
 		return nil, fmt.Errorf("load agent identity: %w", err)
+	}
+	if cert.Leaf == nil {
+		cert.Leaf, err = x509.ParseCertificate(cert.Certificate[0])
+		if err != nil {
+			return nil, fmt.Errorf("parse agent identity: %w", err)
+		}
 	}
 	caPEM, err := os.ReadFile(a.cfg.ServerCAFile)
 	if err != nil {
@@ -111,11 +122,16 @@ func (a *Agent) TLSConfig() (*tls.Config, error) {
 	if !pool.AppendCertsFromPEM(caPEM) {
 		return nil, fmt.Errorf("invalid server ca pem")
 	}
+	a.identity.active.Store(a.loadRotatedIdentity(&cert, caPEM))
 	return &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		ClientAuth:   tls.RequireAndVerifyClientCert,
-		ClientCAs:    pool,
-		MinVersion:   tls.VersionTLS12,
+		// With no static Certificates, this callback also handles clients
+		// connecting by IP without SNI.
+		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			return a.identity.active.Load(), nil
+		},
+		ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCAs:  pool,
+		MinVersion: tls.VersionTLS12,
 	}, nil
 }
 
@@ -128,14 +144,20 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("GET "+protocol.AgentAPIPrefix+"/health", a.handleHealth)
 	mux.HandleFunc("POST "+protocol.AgentAPIPrefix+"/deploy", a.handleDeploy)
 	mux.HandleFunc("POST "+protocol.AgentAPIPrefix+"/update", a.handleUpdate)
+	mux.HandleFunc("POST "+protocol.IdentityRotationPath, a.handleIdentityRotation)
 	return mux
 }
 
 func (a *Agent) handleHealth(w http.ResponseWriter, r *http.Request) {
+	var curve string
+	if cert := a.identity.active.Load(); cert != nil {
+		curve = pki.ECDSACurveName(cert.Leaf.PublicKey)
+	}
 	writeJSON(w, protocol.HealthResponse{
 		AgentID: a.cfg.AgentID, Version: Version,
 		GOOS: runtime.GOOS, GOARCH: runtime.GOARCH,
 		UptimeSeconds: int64(time.Since(a.started).Seconds()), NginxInstalled: a.nginxInstalled,
+		IdentityCurve: curve,
 	})
 }
 

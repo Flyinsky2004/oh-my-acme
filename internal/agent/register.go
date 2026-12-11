@@ -60,13 +60,17 @@ type Registration struct {
 // for a server-identity certificate, so the agent never sends its private key
 // off the machine.
 func GenerateKeyAndCSR(name string) (keyPEM []byte, csrPEM []byte, err error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return generateIdentityCSR(pkix.Name{CommonName: "oh-my-acme-agent:" + name})
+}
+
+func generateIdentityCSR(subject pkix.Name) (keyPEM []byte, csrPEM []byte, err error) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, nil, err
 	}
 	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
-		Subject:            pkix.Name{CommonName: "oh-my-acme-agent:" + name},
-		SignatureAlgorithm: x509.ECDSAWithSHA256,
+		Subject:            subject,
+		SignatureAlgorithm: x509.ECDSAWithSHA384,
 	}, key)
 	if err != nil {
 		return nil, nil, err

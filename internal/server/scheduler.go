@@ -16,6 +16,7 @@ import (
 // avoid hammering the CA at once. Failures are recorded in state and surfaced
 // in the Web UI for manual retry.
 func (s *Server) Scheduler(ctx context.Context, checkInterval time.Duration, log *slog.Logger) {
+	go s.maintainAgentIdentities(ctx)
 	s.checkRenewals(ctx) // run once immediately
 	ticker := time.NewTicker(checkInterval)
 	defer ticker.Stop()

@@ -7,6 +7,7 @@
 package pki
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,19 +15,20 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
 	"net"
+	"strings"
 	"time"
 )
 
 const (
-	// CAPeriod is how long the self-signed CA and the non-rotating identity
-	// certificates are valid. The user explicitly chose no automatic rotation,
-	// so identity certs are long-lived.
+	// The private CA is long-lived. Leaf certificates expire no later than
+	// their issuing CA, including during curve migration.
 	CAPeriod   = 10 * 365 * 24 * time.Hour
 	CertPeriod = 10 * 365 * 24 * time.Hour
 )
@@ -77,7 +79,7 @@ func newSerial() (*big.Int, error) {
 // on the current machine; the caller must persist it under root-owned 0700 /
 // 0600 paths.
 func NewCA(commonName string) (*CA, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +111,9 @@ func NewCA(commonName string) (*CA, error) {
 // sign issues a child certificate signed by the CA using the given template
 // and public key.
 func (ca *CA) sign(tmpl *x509.Certificate, pub any) (*x509.Certificate, error) {
+	if tmpl.NotAfter.After(ca.Cert.NotAfter) {
+		tmpl.NotAfter = ca.Cert.NotAfter
+	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, pub, ca.Key)
 	if err != nil {
 		return nil, err
@@ -141,30 +146,26 @@ func newIdentityTemplate(cn string, dnsNames []string, ips []net.IP, extKeyUsage
 // SignServerIdentity issues the server's TLS identity used on the control
 // port, including localhost and the given server IP(s) as SANs.
 func (ca *CA) SignServerIdentity(serverIPs []net.IP) (*KeyPair, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, err
-	}
 	dns := []string{"localhost"}
 	tmpl, err := newIdentityTemplate("oh-my-acme-server", dns, serverIPs, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
 	if err != nil {
 		return nil, err
 	}
-	cert, err := ca.sign(tmpl, &key.PublicKey)
-	if err != nil {
-		return nil, err
-	}
-	return marshalPair(cert, key)
+	return ca.signNewKey(tmpl)
 }
 
 // SignServerClientIdentity issues the client certificate the server presents
 // when it connects (via mTLS) to agents. Purpose is ClientAuth.
 func (ca *CA) SignServerClientIdentity() (*KeyPair, error) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl, err := newIdentityTemplate("oh-my-acme-server-push", nil, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
 	if err != nil {
 		return nil, err
 	}
-	tmpl, err := newIdentityTemplate("oh-my-acme-server-push", nil, nil, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	return ca.signNewKey(tmpl)
+}
+
+func (ca *CA) signNewKey(tmpl *x509.Certificate) (*KeyPair, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -178,9 +179,24 @@ func (ca *CA) SignServerClientIdentity() (*KeyPair, error) {
 // SignAgentCSR issues an agent server identity from a PEM CSR supplied by the
 // agent, embedding the given source IP(s). The agent keeps its private key.
 func (ca *CA) SignAgentCSR(csrPEM []byte, ips []net.IP) (*KeyPair, error) {
-	block, _ := pem.Decode(csrPEM)
-	if block == nil || block.Type != "CERTIFICATE REQUEST" {
-		return nil, errors.New("invalid CSR: not PEM")
+	csr, err := parseCSR(csrPEM)
+	if err != nil {
+		return nil, err
+	}
+	tmpl, err := newIdentityTemplate(csr.Subject.CommonName, csr.DNSNames, ips, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
+	if err != nil {
+		return nil, err
+	}
+	return ca.signCSR(tmpl, csr)
+}
+
+func parseCSR(csrPEM []byte) (*x509.CertificateRequest, error) {
+	data := bytes.TrimSpace(csrPEM)
+	block, rest := pem.Decode(data)
+	if !bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE REQUEST-----")) ||
+		bytes.Count(data, []byte("-----BEGIN ")) != 1 ||
+		block == nil || block.Type != "CERTIFICATE REQUEST" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, errors.New("invalid CSR: expected one PEM certificate request")
 	}
 	csr, err := x509.ParseCertificateRequest(block.Bytes)
 	if err != nil {
@@ -189,20 +205,112 @@ func (ca *CA) SignAgentCSR(csrPEM []byte, ips []net.IP) (*KeyPair, error) {
 	if err := csr.CheckSignature(); err != nil {
 		return nil, fmt.Errorf("CSR signature invalid: %w", err)
 	}
-	tmpl, err := newIdentityTemplate(csr.Subject.CommonName, csr.DNSNames, ips, []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth})
-	if err != nil {
-		return nil, err
-	}
+	return csr, nil
+}
+
+func (ca *CA) signCSR(tmpl *x509.Certificate, csr *x509.CertificateRequest) (*KeyPair, error) {
 	cert, err := ca.sign(tmpl, csr.PublicKey)
 	if err != nil {
 		return nil, err
 	}
-	// marshal the certificate only (no key) into a KeyPair for transport.
-	var certPEMBuf []byte
-	if err := encodeCert(cert, &certPEMBuf); err != nil {
+	return &KeyPair{CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}), Cert: cert}, nil
+}
+
+// ECDSACurveName reports the public key's curve, independently of the
+// certificate signature algorithm and the TLS handshake group.
+func ECDSACurveName(publicKey any) string {
+	if key, ok := publicKey.(*ecdsa.PublicKey); ok {
+		return key.Curve.Params().Name
+	}
+	return ""
+}
+
+// HasIdentityUsage recognizes an end-entity mTLS identity for exactly one role.
+func HasIdentityUsage(cert *x509.Certificate, usage x509.ExtKeyUsage) bool {
+	return !cert.IsCA && cert.KeyUsage&x509.KeyUsageDigitalSignature != 0 &&
+		len(cert.ExtKeyUsage) == 1 && cert.ExtKeyUsage[0] == usage && len(cert.UnknownExtKeyUsage) == 0
+}
+
+var subjectAltNameOID = asn1.ObjectIdentifier{2, 5, 29, 17}
+
+func identitySAN(cert *x509.Certificate) pkix.Extension {
+	for _, ext := range cert.Extensions {
+		if ext.Id.Equal(subjectAltNameOID) {
+			return ext
+		}
+	}
+	return pkix.Extension{}
+}
+
+// SameIdentityNames compares the exact subject and SAN, including name types
+// x509 does not expose in its parsed DNSNames/IPAddresses fields.
+func SameIdentityNames(previous, next *x509.Certificate) bool {
+	oldSAN, newSAN := identitySAN(previous), identitySAN(next)
+	return bytes.Equal(previous.RawSubject, next.RawSubject) &&
+		oldSAN.Critical == newSAN.Critical && bytes.Equal(oldSAN.Value, newSAN.Value)
+}
+
+// IsAgentIdentityAt checks the SAN against the IP stored at registration.
+// Registration by the project's Agent creates exactly one IP SAN.
+func IsAgentIdentityAt(cert *x509.Certificate, address net.IP) bool {
+	if !HasIdentityUsage(cert, x509.ExtKeyUsageServerAuth) ||
+		!strings.HasPrefix(cert.Subject.CommonName, "oh-my-acme-agent:") || address == nil {
+		return false
+	}
+	var names []asn1.RawValue
+	rest, err := asn1.Unmarshal(identitySAN(cert).Value, &names)
+	return err == nil && len(rest) == 0 && len(names) == 1 &&
+		names[0].Class == asn1.ClassContextSpecific && names[0].Tag == 7 &&
+		!names[0].IsCompound && net.IP(names[0].Bytes).Equal(address)
+}
+
+// ReissueAgentIdentity signs a key-only P-384 CSR for the authenticated
+// project identity at its registered IP. The caller must authenticate the old
+// leaf through TLS and bind the exchange to the registered Agent ID.
+func (ca *CA) ReissueAgentIdentity(csrPEM []byte, previous *x509.Certificate, address net.IP) (*KeyPair, error) {
+	if ECDSACurveName(previous.PublicKey) != "P-256" ||
+		!IsAgentIdentityAt(previous, address) || previous.CheckSignatureFrom(ca.Cert) != nil {
+		return nil, errors.New("legacy agent certificate does not match the registered identity")
+	}
+	csr, err := parseCSR(csrPEM)
+	if err != nil {
 		return nil, err
 	}
-	return &KeyPair{CertPEM: certPEMBuf, Cert: cert}, nil
+	if ECDSACurveName(csr.PublicKey) != "P-384" ||
+		!bytes.Equal(csr.RawSubject, []byte{0x30, 0x00}) ||
+		len(csr.Extensions) != 0 || len(csr.Attributes) != 0 {
+		return nil, errors.New("agent rotation requires an empty subject and a P-384 key with no extensions")
+	}
+	tmpl, err := reissueTemplate(previous, x509.ExtKeyUsageServerAuth)
+	if err != nil {
+		return nil, err
+	}
+	return ca.signCSR(tmpl, csr)
+}
+
+// ReissueServerIdentity creates a new local TLS key while retaining the
+// existing purpose, subject and SANs under the same CA.
+func (ca *CA) ReissueServerIdentity(previous *x509.Certificate, usage x509.ExtKeyUsage) (*KeyPair, error) {
+	if !HasIdentityUsage(previous, usage) || previous.CheckSignatureFrom(ca.Cert) != nil {
+		return nil, errors.New("server identity has the wrong issuer or purpose")
+	}
+	tmpl, err := reissueTemplate(previous, usage)
+	if err != nil {
+		return nil, err
+	}
+	return ca.signNewKey(tmpl)
+}
+
+func reissueTemplate(previous *x509.Certificate, usage x509.ExtKeyUsage) (*x509.Certificate, error) {
+	tmpl, err := newIdentityTemplate("", nil, nil, []x509.ExtKeyUsage{usage})
+	if err != nil {
+		return nil, err
+	}
+	tmpl.RawSubject = previous.RawSubject
+	if san := identitySAN(previous); san.Id != nil {
+		tmpl.ExtraExtensions = []pkix.Extension{san}
+	}
+	return tmpl, nil
 }
 
 func marshalPair(cert *x509.Certificate, key *ecdsa.PrivateKey) (*KeyPair, error) {

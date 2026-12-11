@@ -1,13 +1,14 @@
 // Package protocol defines the wire types exchanged between the oh-my-acme
 // server and agent. The server connects to the agent over mTLS to push
-// certificates; the agent connects to the server's control port to register
-// and to renew internal identity certs.
+// certificates and rotate Agent identities. The agent connects to the
+// server's control port to register.
 package protocol
 
 // API version prefix for all endpoints.
 const (
-	AgentAPIPrefix   = "/v1"
-	ControlAPIPrefix = "/v1"
+	AgentAPIPrefix       = "/v1"
+	ControlAPIPrefix     = "/v1"
+	IdentityRotationPath = AgentAPIPrefix + "/identity/rotate"
 )
 
 // ---- Agent registration (agent -> server control port) ----
@@ -94,4 +95,21 @@ type HealthResponse struct {
 	UptimeSeconds    int64  `json:"uptime_seconds"`
 	NginxInstalled   bool   `json:"nginx_installed"`
 	NginxConfigValid bool   `json:"nginx_config_valid"`
+	// IdentityCurve also advertises support for the rotation route. Peer
+	// certificate observations must come from the TLS handshake.
+	IdentityCurve string `json:"identity_curve,omitempty"`
+}
+
+// IdentityRotationRequest starts an exchange when Challenge and CertPEM are
+// empty. An install supplies both values. No trust material or key is sent.
+type IdentityRotationRequest struct {
+	AgentID   string `json:"agent_id"`
+	Challenge string `json:"challenge,omitempty"`
+	CertPEM   string `json:"cert_pem,omitempty"`
+}
+
+type IdentityRotationResponse struct {
+	AgentID   string `json:"agent_id"`
+	Challenge string `json:"challenge"`
+	CSR       string `json:"csr"`
 }

@@ -139,3 +139,15 @@
 - 修复的 commit：同一验收修复提交。
 - Done right: `handleIdentityRotation` 写出 HTTP 408 后退出。`TestCanceledIdentityInstallReturnsRequestTimeout` 验证已取消的安装请求不写入文件且保留原身份。本轮仅编译测试源码。
 - Seen 1× (2026-12-12).
+
+**命中高置信度前置扫描特征的请求，阈值前也必须立即拒绝，不得透传给业务 Handler。**
+- `fbb846a` 的 `ScanGuard.serveHTTP` 在前置扫描命中且未达阈值、来源不可封禁或状态表满时继续调用 `next.ServeHTTP`，导致明显扫描请求仍进入 Web 与控制端业务处理。无项目 issue。
+- 修复的 commit：`14c4a74`，对非显式豁免来源的高置信度前置扫描请求在阈值前、不可封禁来源及容量不足时立即返回通用 `404` 与基础安全头，达到阈值及封禁期返回 `429` 与 `Retry-After`，仅显式豁免来源与正常路径进入业务 Handler。
+- Done right: 保持 `scan_exempt_cidrs` 与正常路由放行，其余命中高置信度前置扫描特征的请求在 `scanGuard.serveHTTP` 入口短路拒绝；由 `TestScanGuardWebTrustedProxyAndFallbackSafety`、`TestScanGuardNormalTrafficAndClassification` 和 `TestScanGuardBoundsSanitizedLogsAndConcurrency` 断言内部 Handler 未被调用且返回 `404` 或 `429`。
+- Seen 1× (2026-12-12).
+
+**有界扫描防护表满载未到期封禁项时，不得提前淘汰有效封禁，新源高置信探测仍须立即拒绝。**
+- `fbb846a` 的 `evictOneLocked` 在 `unbanned` 队列为空时会淘汰 `banned.Back()`，使大量新来源的探测洪峰可以提前驱逐仍在有效期内的封禁记录。无项目 issue。
+- 修复的 commit：`14c4a74`，容量满时仅清理过期项或淘汰最旧未封禁项；若全表均为未到期封禁则拒绝写入新源（记录 `ban_skipped=capacity_full`）并保留全部有效封禁，同时对新源高置信探测仍立即返回 `404`。
+- Done right: `recordSignal` 仅从 `unbanned.Back()` 回收槽位而不触碰未到期 `banned` 列表，`serveHTTP` 对未入表的高置信探测仍立即返回 `404`；由 `TestScanGuardBoundsSanitizedLogsAndConcurrency` 断言已生效封禁不被驱逐且溢出新源返回 `404`。
+- Seen 1× (2026-12-12).

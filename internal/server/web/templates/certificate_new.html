@@ -34,12 +34,14 @@
     </div>
     <div class="field">
       <label class="field-label" for="key-type">私钥算法</label>
-      <select id="key-type" name="key_type">
-        <option value="ec-256" {{if eq $.KeyType "ec-256"}}selected{{end}}>EC-256（默认）</option>
-        <option value="ec-384" {{if eq $.KeyType "ec-384"}}selected{{end}}>EC-384</option>
+      <select id="key-type" name="key_type" aria-describedby="key-type-hint">
+        <option value="" {{if eq $.KeyType ""}}selected{{end}}>使用服务器默认值</option>
+        <option value="ec-256" {{if eq $.KeyType "ec-256"}}selected{{end}}>EC-256（P-256，可显式选择）</option>
+        <option value="ec-384" {{if eq $.KeyType "ec-384"}}selected{{end}}>EC-384（P-384）</option>
         <option value="rsa-2048" {{if eq $.KeyType "rsa-2048"}}selected{{end}}>RSA-2048</option>
         <option value="rsa-4096" {{if eq $.KeyType "rsa-4096"}}selected{{end}}>RSA-4096</option>
       </select>
+      <span class="hint" id="key-type-hint">留空使用服务器当前默认算法；编辑已有证书时按其记录的算法预选，续期沿用该算法。</span>
     </div>
     <div class="field field-full">
       <span class="field-label">目标 Agent</span>

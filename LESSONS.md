@@ -97,3 +97,9 @@
 - 修复的 commit：无；同轮将输出重定向到文件后重跑并记录 `EXIT=0`。
 - Done right: 用 `go run ... > log 2>&1; echo "EXIT=$?"` 避免管道；必须用管道时取 zsh 的 `$pipestatus[1]` 或先 `set -o pipefail`。
 - Seen 1× (2026-12-12).
+
+**在仓库模块目录外运行 `go run` 时，显式禁用模块模式或提供 `go.mod`。**
+- 2026-12-12 证书默认算法任务的模板静态校验中，在 `/tmp` 临时目录直接执行 `go run .` 报 `go.mod file not found`，首次校验未运行，验证程序本身无问题。无项目 issue。
+- 修复的 commit：无；同轮改用 `GO111MODULE=off go run main.go <templates-dir>` 后通过。
+- Done right: 把临时验证程序放在仓库外，并用 `GO111MODULE=off go run main.go ...` 运行；或在该临时目录写入独立 `go.mod` 后再运行。
+- Seen 1× (2026-12-12).

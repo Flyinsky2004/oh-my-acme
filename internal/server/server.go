@@ -290,8 +290,14 @@ func (s *Server) ensureDefaults() {
 				}
 			}
 		}
-		if st.Config.DefaultKeyType == "" {
-			st.Config.DefaultKeyType = "ec-256"
+		// New installs default to ECDSA P-384. States created by older builds
+		// store ec-256 here, either from the old default or an explicit choice.
+		// This baseline has no product entry that writes this field, so the two
+		// sources are indistinguishable; migrate ec-256 to ec-384 and keep any
+		// other explicitly configured global algorithm. Per-certificate KeyType
+		// values are never rewritten.
+		if st.Config.DefaultKeyType == "" || st.Config.DefaultKeyType == domain.KeyTypeEC256 {
+			st.Config.DefaultKeyType = domain.KeyTypeEC384
 		}
 		if st.Config.RenewPreferenceDays <= 0 {
 			st.Config.RenewPreferenceDays = 30

@@ -39,7 +39,7 @@ func loadDefaults(dataDir string) domain.State {
 			WebPort:                     8080,
 			AgentControlListen:          "0.0.0.0",
 			AgentControlPort:            9444,
-			DefaultKeyType:              domain.KeyTypeEC256,
+			DefaultKeyType:              domain.KeyTypeEC384,
 			RenewPreferenceDays:         30,
 			RenewCheckInterval:          "24h",
 			DNSSleepSeconds:             0,

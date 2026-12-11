@@ -11,6 +11,16 @@ import (
 	"github.com/Flyinsky2004/oh-my-acme/internal/domain"
 )
 
+func TestDefaultKeyTypeIsEC384(t *testing.T) {
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := st.State().Config.DefaultKeyType; got != domain.KeyTypeEC384 {
+		t.Fatalf("default key type = %q, want %q", got, domain.KeyTypeEC384)
+	}
+}
+
 func TestStateReturnsDeepSnapshot(t *testing.T) {
 	st, err := Open(t.TempDir())
 	if err != nil {

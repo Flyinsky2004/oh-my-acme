@@ -1,13 +1,41 @@
 {{define "certificate-row"}}
 <tr id="cert-{{.ID}}" {{if .Running}}hx-get="/certificates/{{.ID}}/row" hx-trigger="every 5s" hx-sync="this:replace" hx-target="this" hx-swap="outerHTML"{{end}}>
-  <td class="cell-primary">{{.RootDomain}}</td>
-  <td>
-    <span class="badge {{.IssueStatus}}">{{.IssueStatusLabel}}</span>
-    {{if .LastError}}<div class="certificate-error" role="alert">{{template "icon-alert"}}<span>{{.LastError}}</span></div>{{end}}
-    {{if .DeployError}}<div class="certificate-error" role="alert">{{template "icon-alert"}}<span>{{.DeployError}}</span></div>{{end}}
+  <td class="cell-primary cert-domain">
+    <span class="cert-domain-name">{{.RootDomain}}</span>
+    <span class="cert-meta-line">
+      {{if .Enabled}}<span class="badge success">已启用</span>{{else}}<span class="badge disabled">已停用</span>{{end}}
+      {{if .SANCount}}<span class="cert-meta-chip">{{.SANCount}} 个 SAN</span>{{end}}
+    </span>
   </td>
-  <td>{{.IssuedAt}} → {{.ExpiresAt}}</td>
-  <td><code>{{.KeyType}}</code></td>
+  <td class="cert-status">
+    <div class="cert-status-line">
+      <span class="badge {{.IssueStatus}}">{{.IssueStatusLabel}}</span>
+      {{if .DeployStatusLabel}}<span class="badge {{.DeployStatus}}">{{.DeployStatusLabel}}</span>{{end}}
+    </div>
+    <div class="cert-targets">{{if .TargetAgentCount}}目标 Agent：{{.TargetAgentCount}} 个{{else}}未配置目标 Agent{{end}}</div>
+    {{if .LastError}}<div class="certificate-error" role="alert">{{template "icon-alert"}}<details class="cert-error"><summary class="cert-error-summary"><span class="cert-error-preview">{{.LastError}}</span><span class="cert-error-action"><span class="cert-error-open">展开</span><span class="cert-error-close">收起</span></span></summary><div class="cert-error-full">{{.LastError}}</div></details></div>{{end}}
+    {{if .DeployError}}<div class="certificate-error" role="alert">{{template "icon-alert"}}<details class="cert-error"><summary class="cert-error-summary"><span class="cert-error-preview">{{.DeployError}}</span><span class="cert-error-action"><span class="cert-error-open">展开</span><span class="cert-error-close">收起</span></span></summary><div class="cert-error-full">{{.DeployError}}</div></details></div>{{end}}
+  </td>
+  <td class="cert-validity">{{.IssuedAt}} → {{.ExpiresAt}}{{if not .HasCertificate}}<span class="cert-validity-hint">尚未签发</span>{{end}}</td>
+  <td class="cert-params">
+    <details class="cert-param-details">
+      <summary class="cert-param-summary">
+        <span class="cert-param-ca">{{if .ACMEName}}{{.ACMEName}}{{else}}未配置 CA{{end}}</span>
+        <span class="cert-param-line">{{if .KeyType}}<code>{{.KeyType}}</code>{{else}}密钥算法未配置{{end}}{{if .SANCount}} · {{.SANCount}} 个 SAN{{end}}</span>
+        <span class="cert-param-action"><span class="cert-param-open">详情</span><span class="cert-param-close">收起</span></span>
+      </summary>
+      <dl class="cert-param-list">
+        <div><dt>ACME CA（配置）</dt><dd>{{if .ACMEName}}{{.ACMEName}}{{else}}未配置{{end}}</dd></div>
+        <div><dt>密钥算法（配置）</dt><dd>{{if .KeyType}}<code>{{.KeyType}}</code>{{else}}未配置{{end}}</dd></div>
+        <div><dt>SAN（配置）</dt><dd>{{if .SANs}}<span class="cert-param-sans">{{range .SANs}}<code>{{.}}</code>{{end}}</span>{{else}}未配置额外 SAN{{end}}</dd></div>
+        <div><dt>证书序列号（已签发）</dt><dd>{{if .HasCertificate}}{{if .Serial}}<code>{{.Serial}}</code>{{else}}未记录{{end}}{{else}}尚未签发{{end}}</dd></div>
+        <div><dt>有效期（已签发）</dt><dd>{{if .HasCertificate}}{{.IssuedAt}} → {{.ExpiresAt}}{{else}}尚未签发{{end}}</dd></div>
+        <div><dt>目标 Agent（配置）</dt><dd>{{if .TargetAgentCount}}{{.TargetAgentCount}} 个{{else}}未配置{{end}}</dd></div>
+        <div><dt>部署状态（记录）</dt><dd>{{if .HasCertificate}}{{if .DeployStatusLabel}}<span class="badge {{.DeployStatus}}">{{.DeployStatusLabel}}</span>{{else}}未记录{{end}}{{else}}尚未签发{{end}}</dd></div>
+        <div><dt>启用状态（配置）</dt><dd>{{if .Enabled}}已启用{{else}}已停用{{end}}</dd></div>
+      </dl>
+    </details>
+  </td>
   <td><div class="cell-actions">
     {{if .Issuing}}
       <button type="button" disabled>{{template "icon-refresh"}}签发中</button>
@@ -37,7 +65,7 @@
   <div class="table-scroll" role="region" tabindex="0" aria-label="证书列表">
     <table class="certificate-table">
       <caption class="sr-only">已配置证书</caption>
-      <thead><tr><th scope="col">域名</th><th scope="col">状态</th><th scope="col">有效期</th><th scope="col">私钥算法</th><th scope="col">操作</th></tr></thead>
+      <thead><tr><th scope="col">域名</th><th scope="col">状态</th><th scope="col">有效期</th><th scope="col">参数</th><th scope="col">操作</th></tr></thead>
       <tbody>{{range .Certs}}{{template "certificate-row" .}}{{end}}</tbody>
     </table>
   </div>

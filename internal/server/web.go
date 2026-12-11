@@ -486,7 +486,7 @@ func (w *Web) handleCertificates(rw http.ResponseWriter, r *http.Request) {
 	st := w.srv.st.State()
 	rows := make([]certificateRow, 0, len(st.Certificates))
 	for _, cert := range st.Certificates {
-		rows = append(rows, makeCertificateRow(cert))
+		rows = append(rows, certificateRowWithCA(st, cert))
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i].RootDomain < rows[j].RootDomain })
 	w.page(rw, r, "证书", "/certificates", "certificates", map[string]any{"Certs": rows})
@@ -727,13 +727,14 @@ func certificateDeploymentCompleteForAgents(cert *domain.Certificate, agents []s
 }
 
 func (w *Web) renderCertificateRow(rw http.ResponseWriter, id string) {
-	cert := w.srv.st.State().Certificates[id]
+	st := w.srv.st.State()
+	cert := st.Certificates[id]
 	if cert == nil {
 		writeJSONErr(rw, http.StatusNotFound, "certificate not found")
 		return
 	}
 	rw.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := w.tmpl.ExecuteTemplate(rw, "certificate-row", makeCertificateRow(cert)); err != nil {
+	if err := w.tmpl.ExecuteTemplate(rw, "certificate-row", certificateRowWithCA(st, cert)); err != nil {
 		w.srv.log.Error("render certificate row failed", "cert_id", id, "err", err)
 	}
 }
@@ -1258,6 +1259,15 @@ type certificateRow struct {
 	Running              bool
 	CanDeploy            bool
 	DeployDisabledReason string
+	Enabled              bool
+	HasCertificate       bool
+	DeployStatus         string
+	DeployStatusLabel    string
+	SANs                 []string
+	SANCount             int
+	Serial               string
+	ACMEName             string
+	TargetAgentCount     int
 }
 
 type certificateDeployLog struct {
@@ -1328,11 +1338,22 @@ func makeCertificateRow(cert *domain.Certificate) certificateRow {
 		domain.StatusPending: "待签发", domain.StatusRunning: "签发中",
 		domain.StatusSuccess: "已签发", domain.StatusFailed: "失败",
 	}[cert.IssueStatus]
+	if label == "" {
+		label = "未知状态"
+		if cert.IssueStatus == "" {
+			label = "未记录"
+		}
+	}
 	expiresAt := "—"
 	issuedAt := "—"
-	if cert.Current != nil {
-		issuedAt = cert.Current.IssuedAt.Format("2006-01-02")
-		expiresAt = cert.Current.ExpiresAt.Format("2006-01-02")
+	hasCertificate := cert.Current != nil
+	if hasCertificate {
+		if !cert.Current.IssuedAt.IsZero() {
+			issuedAt = cert.Current.IssuedAt.Format("2006-01-02")
+		}
+		if !cert.Current.ExpiresAt.IsZero() {
+			expiresAt = cert.Current.ExpiresAt.Format("2006-01-02")
+		}
 	}
 	issuing := cert.IssueStatus == domain.StatusRunning
 	deploying := cert.DeployStatus == domain.StatusRunning
@@ -1347,6 +1368,11 @@ func makeCertificateRow(cert *domain.Certificate) certificateRow {
 	} else if len(cert.TargetAgents) == 0 {
 		disabledReason = "未配置目标 Agent"
 	}
+	sans := append([]string(nil), cert.SanDomains...)
+	serial := ""
+	if hasCertificate {
+		serial = cert.Current.Serial
+	}
 	return certificateRow{
 		ID: cert.ID, RootDomain: cert.RootDomain,
 		IssueStatus: string(cert.IssueStatus), IssueStatusLabel: label,
@@ -1354,6 +1380,9 @@ func makeCertificateRow(cert *domain.Certificate) certificateRow {
 		LastError: cert.LastError, DeployError: certificateDeployError(cert),
 		Issuing: issuing, Deploying: deploying, Running: issuing || deploying, CanDeploy: canDeploy,
 		DeployDisabledReason: disabledReason,
+		Enabled:              cert.Enabled, HasCertificate: hasCertificate,
+		DeployStatus: string(cert.DeployStatus), DeployStatusLabel: deployStatusLabel(cert.DeployStatus),
+		SANs: sans, SANCount: len(sans), Serial: serial, TargetAgentCount: len(cert.TargetAgents),
 	}
 }
 

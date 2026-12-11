@@ -27,21 +27,24 @@ func newTestScanLogger(buf *bytes.Buffer) *slog.Logger {
 func TestScanGuardWebTrustedProxyAndFallbackSafety(t *testing.T) {
 	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
 	var logBuf bytes.Buffer
-	guard := NewScanGuard(ScanGuardConfig{
-		Surface:        ScanSurfaceWeb,
-		Logger:         newTestScanLogger(&logBuf),
-		TrustedProxies: []string{"127.0.0.1/32", "10.0.0.0/8"},
-		ExemptCIDRs:    []string{"198.51.100.250/32", "not-a-cidr"},
-		Threshold:      3,
-		Window:         2 * time.Minute,
-		BanDuration:    10 * time.Minute,
-		Now:            func() time.Time { return now },
-	})
-	handler := guard.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	guard := newScanGuard(
+		scanSurfaceWeb,
+		newTestScanLogger(&logBuf),
+		[]string{"127.0.0.1/32", "10.0.0.0/8"},
+		[]string{"198.51.100.250/32", "not-a-cidr"},
+	)
+	guard.threshold = 3
+	guard.now = func() time.Time { return now }
+
+	innerCalls := 0
+	handler := guard.wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		innerCalls++
 		rw.WriteHeader(http.StatusOK)
 	}))
 
-	// Direct untrusted peer cannot spoof its identity via X-Forwarded-For / X-Real-IP.
+	// Direct untrusted peer cannot spoof forwarding headers; high-confidence
+	// probes are rejected immediately (404 before threshold, 429 at threshold)
+	// without invoking the business handler.
 	for i := 0; i < 3; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/.env", nil)
 		req.RemoteAddr = "203.0.113.10:40000"
@@ -49,15 +52,21 @@ func TestScanGuardWebTrustedProxyAndFallbackSafety(t *testing.T) {
 		req.Header.Set("X-Real-IP", "198.51.100.88")
 		rw := httptest.NewRecorder()
 		handler.ServeHTTP(rw, req)
-		want := http.StatusOK
+		want := http.StatusNotFound
 		if i == 2 {
 			want = http.StatusTooManyRequests
 		}
 		if rw.Code != want {
 			t.Fatalf("direct probe %d: status = %d, want %d", i+1, rw.Code, want)
 		}
+		if rw.Header().Get("X-Content-Type-Options") != "nosniff" || rw.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("direct probe %d missing baseline security headers: %+v", i+1, rw.Header())
+		}
 	}
-	// The spoofed IP must not be banned.
+	if innerCalls != 0 {
+		t.Fatalf("high-confidence probes invoked inner handler %d times", innerCalls)
+	}
+	// The spoofed IP must remain unaffected.
 	reqOther := httptest.NewRequest(http.MethodGet, "/login", nil)
 	reqOther.RemoteAddr = "198.51.100.99:40001"
 	rwOther := httptest.NewRecorder()
@@ -67,13 +76,14 @@ func TestScanGuardWebTrustedProxyAndFallbackSafety(t *testing.T) {
 	}
 
 	// Trusted proxy chain resolves the rightmost untrusted client IP.
+	innerBefore := innerCalls
 	for i := 0; i < 3; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/wp-login.php", nil)
 		req.RemoteAddr = "127.0.0.1:50000"
 		req.Header.Set("X-Forwarded-For", "198.51.100.1, 203.0.113.20, 10.0.0.5")
 		rw := httptest.NewRecorder()
 		handler.ServeHTTP(rw, req)
-		want := http.StatusOK
+		want := http.StatusNotFound
 		if i == 2 {
 			want = http.StatusTooManyRequests
 		}
@@ -81,14 +91,14 @@ func TestScanGuardWebTrustedProxyAndFallbackSafety(t *testing.T) {
 			t.Fatalf("proxied probe %d: status = %d, want %d", i+1, rw.Code, want)
 		}
 	}
+	if innerCalls != innerBefore {
+		t.Fatalf("proxied high-confidence probes reached inner handler")
+	}
 
-	// Fallback to a configured trusted proxy, loopback, invalid, or zoned source
-	// must never enter the ban table even past threshold.
+	// Non-bannable sources (proxy fallback, loopback, invalid, zoned) still get
+	// immediate 404 on high-confidence probes without invoking inner or banning.
 	nonBannable := []struct {
-		name      string
-		remote    string
-		forwarded string
-		realIP    string
+		name, remote, forwarded, realIP string
 	}{
 		{name: "proxy fallback malformed XFF", remote: "10.0.0.9:51000", forwarded: "malformed"},
 		{name: "proxy fallback missing headers", remote: "10.0.0.9:51001"},
@@ -97,9 +107,9 @@ func TestScanGuardWebTrustedProxyAndFallbackSafety(t *testing.T) {
 		{name: "ipv6 loopback", remote: "[::1]:51004"},
 		{name: "invalid remote", remote: "not-an-ip"},
 		{name: "zoned ipv6 forwarded", remote: "127.0.0.1:51005", forwarded: "2001:db8::1%eth0"},
-		{name: "exempt cidr", remote: "127.0.0.1:51006", forwarded: "198.51.100.250"},
 	}
 	for _, tc := range nonBannable {
+		before := innerCalls
 		for i := 0; i < 5; i++ {
 			req := httptest.NewRequest(http.MethodGet, "/.git/config", nil)
 			req.RemoteAddr = tc.remote
@@ -111,24 +121,50 @@ func TestScanGuardWebTrustedProxyAndFallbackSafety(t *testing.T) {
 			}
 			rw := httptest.NewRecorder()
 			handler.ServeHTTP(rw, req)
-			if rw.Code != http.StatusOK {
-				t.Fatalf("%s attempt %d: unexpectedly blocked with %d", tc.name, i+1, rw.Code)
+			if rw.Code != http.StatusNotFound {
+				t.Fatalf("%s probe %d: status = %d, want 404", tc.name, i+1, rw.Code)
 			}
 		}
+		if innerCalls != before {
+			t.Fatalf("%s probe reached inner handler", tc.name)
+		}
+		// Normal routes from the same non-bannable source remain accessible.
+		reqNormal := httptest.NewRequest(http.MethodGet, "/login", nil)
+		reqNormal.RemoteAddr = tc.remote
+		if tc.forwarded != "" {
+			reqNormal.Header.Set("X-Forwarded-For", tc.forwarded)
+		}
+		rwNormal := httptest.NewRecorder()
+		handler.ServeHTTP(rwNormal, reqNormal)
+		if rwNormal.Code != http.StatusOK {
+			t.Fatalf("%s normal request blocked with %d", tc.name, rwNormal.Code)
+		}
+	}
+
+	// Explicit scan_exempt_cidrs bypasses scan rejection and banning.
+	reqExempt := httptest.NewRequest(http.MethodGet, "/.git/config", nil)
+	reqExempt.RemoteAddr = "127.0.0.1:51006"
+	reqExempt.Header.Set("X-Forwarded-For", "198.51.100.250")
+	rwExempt := httptest.NewRecorder()
+	handler.ServeHTTP(rwExempt, reqExempt)
+	if rwExempt.Code != http.StatusOK {
+		t.Fatalf("exempt source status = %d, want 200", rwExempt.Code)
 	}
 }
 
 func TestScanGuardSurfaceIsolationAndControlPeerOnly(t *testing.T) {
 	srv := &Server{
-		cfg: Config{
-			TrustedProxies: []string{"127.0.0.1/32", "10.0.0.0/8"},
-		},
+		cfg: Config{TrustedProxies: []string{"127.0.0.1/32", "10.0.0.0/8"}},
 		log: newTestScanLogger(nil),
 	}
+	webInnerCalls := 0
 	webHandler := srv.WrapWebHandler(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		webInnerCalls++
 		rw.WriteHeader(http.StatusOK)
 	}))
+	ctlInnerCalls := 0
 	controlHandler := srv.WrapControlHandler(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		ctlInnerCalls++
 		if r.Method == http.MethodPost && r.URL.Path == protocol.ControlAPIPrefix+"/register" {
 			rw.WriteHeader(http.StatusOK)
 			return
@@ -136,12 +172,22 @@ func TestScanGuardSurfaceIsolationAndControlPeerOnly(t *testing.T) {
 		http.NotFound(rw, r)
 	}))
 
-	// Trigger a ban on the Web surface from 203.0.113.30.
-	for i := 0; i < defaultScanWebThreshold; i++ {
+	// Trigger a ban on Web from 203.0.113.30.
+	for i := 0; i < scanWebThreshold; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/.env", nil)
 		req.RemoteAddr = "203.0.113.30:41000"
 		rw := httptest.NewRecorder()
 		webHandler.ServeHTTP(rw, req)
+		want := http.StatusNotFound
+		if i == scanWebThreshold-1 {
+			want = http.StatusTooManyRequests
+		}
+		if rw.Code != want {
+			t.Fatalf("web probe %d: status = %d, want %d", i+1, rw.Code, want)
+		}
+	}
+	if webInnerCalls != 0 {
+		t.Fatalf("web probes invoked inner handler %d times", webInnerCalls)
 	}
 	reqWebBlocked := httptest.NewRequest(http.MethodGet, "/login", nil)
 	reqWebBlocked.RemoteAddr = "203.0.113.30:41001"
@@ -151,7 +197,7 @@ func TestScanGuardSurfaceIsolationAndControlPeerOnly(t *testing.T) {
 		t.Fatalf("web status after ban = %d, want 429", rwWebBlocked.Code)
 	}
 
-	// The same IP must still be allowed to register on the control surface.
+	// Same IP can still register on the control surface.
 	reqCtl := httptest.NewRequest(http.MethodPost, protocol.ControlAPIPrefix+"/register", nil)
 	reqCtl.RemoteAddr = "203.0.113.30:41002"
 	rwCtl := httptest.NewRecorder()
@@ -159,23 +205,30 @@ func TestScanGuardSurfaceIsolationAndControlPeerOnly(t *testing.T) {
 	if rwCtl.Code != http.StatusOK {
 		t.Fatalf("control registration blocked by web ban: status = %d", rwCtl.Code)
 	}
-	if got := rwCtl.Header().Get("X-Content-Type-Options"); got != "nosniff" {
-		t.Fatalf("control X-Content-Type-Options = %q, want nosniff", got)
-	}
-	if got := rwCtl.Header().Get("Cache-Control"); got != "no-store" {
-		t.Fatalf("control Cache-Control = %q, want no-store", got)
+	if rwCtl.Header().Get("X-Content-Type-Options") != "nosniff" || rwCtl.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("control response missing hardening headers: %+v", rwCtl.Header())
 	}
 
-	// Control surface ignores forwarding headers even when RemoteAddr is in TrustedProxies.
-	for i := 0; i < 6; i++ {
+	// Control ignores forwarding headers even when peer is in TrustedProxies.
+	beforeCtl := ctlInnerCalls
+	for i := 0; i < 5; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/.env", nil)
 		req.RemoteAddr = "10.0.0.7:42000"
 		req.Header.Set("X-Forwarded-For", "203.0.113.44")
 		req.Header.Set("X-Real-IP", "203.0.113.45")
 		rw := httptest.NewRecorder()
 		controlHandler.ServeHTTP(rw, req)
+		want := http.StatusNotFound
+		if i == 4 {
+			want = http.StatusTooManyRequests
+		}
+		if rw.Code != want {
+			t.Fatalf("control probe %d: status = %d, want %d", i+1, rw.Code, want)
+		}
 	}
-	// Forwarded IP 203.0.113.44 must remain unaffected on control; peer 10.0.0.7 is banned.
+	if ctlInnerCalls != beforeCtl {
+		t.Fatalf("control high-confidence probes reached inner handler")
+	}
 	reqForwarded := httptest.NewRequest(http.MethodPost, protocol.ControlAPIPrefix+"/register", nil)
 	reqForwarded.RemoteAddr = "203.0.113.44:42001"
 	rwForwarded := httptest.NewRecorder()
@@ -194,13 +247,10 @@ func TestScanGuardSurfaceIsolationAndControlPeerOnly(t *testing.T) {
 
 func TestScanGuardNormalTrafficAndClassification(t *testing.T) {
 	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
-	webGuard := NewScanGuard(ScanGuardConfig{
-		Surface:   ScanSurfaceWeb,
-		Logger:    newTestScanLogger(nil),
-		Threshold: 3,
-		Now:       func() time.Time { return now },
-	})
-	webHandler := webGuard.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	webGuard := newScanGuard(scanSurfaceWeb, newTestScanLogger(nil), nil, nil)
+	webGuard.threshold = 3
+	webGuard.now = func() time.Time { return now }
+	webHandler := webGuard.wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/missing-page", "/static/missing.js":
 			http.NotFound(rw, r)
@@ -209,24 +259,22 @@ func TestScanGuardNormalTrafficAndClassification(t *testing.T) {
 		}
 	}))
 
-	// Normal routes, login failures, static assets, well-known paths, and
-	// scattered 404s must never trigger Web scan bans.
 	benignPaths := []struct {
-		method string
-		path   string
+		method, path string
+		wantStatus   int
 	}{
-		{http.MethodGet, "/"},
-		{http.MethodGet, "/login"},
-		{http.MethodPost, "/login"},
-		{http.MethodPost, "/setup"},
-		{http.MethodGet, "/static/app.css"},
-		{http.MethodGet, "/static/missing.js"},
-		{http.MethodGet, "/favicon.ico"},
-		{http.MethodGet, "/robots.txt"},
-		{http.MethodGet, "/.well-known/acme-challenge/sample"},
-		{http.MethodGet, "/missing-page"},
-		{http.MethodGet, "/certificates"},
-		{http.MethodGet, "/agents"},
+		{http.MethodGet, "/", http.StatusOK},
+		{http.MethodGet, "/login", http.StatusOK},
+		{http.MethodPost, "/login", http.StatusOK},
+		{http.MethodPost, "/setup", http.StatusOK},
+		{http.MethodGet, "/static/app.css", http.StatusOK},
+		{http.MethodGet, "/static/missing.js", http.StatusNotFound},
+		{http.MethodGet, "/favicon.ico", http.StatusOK},
+		{http.MethodGet, "/robots.txt", http.StatusOK},
+		{http.MethodGet, "/.well-known/acme-challenge/sample", http.StatusOK},
+		{http.MethodGet, "/missing-page", http.StatusNotFound},
+		{http.MethodGet, "/certificates", http.StatusOK},
+		{http.MethodGet, "/agents", http.StatusOK},
 	}
 	for round := 0; round < 5; round++ {
 		for _, tc := range benignPaths {
@@ -234,21 +282,17 @@ func TestScanGuardNormalTrafficAndClassification(t *testing.T) {
 			req.RemoteAddr = "203.0.113.50:43000"
 			rw := httptest.NewRecorder()
 			webHandler.ServeHTTP(rw, req)
-			if rw.Code == http.StatusTooManyRequests {
-				t.Fatalf("benign Web request %s %s triggered 429", tc.method, tc.path)
+			if rw.Code != tc.wantStatus {
+				t.Fatalf("benign Web %s %s: status = %d, want %d", tc.method, tc.path, rw.Code, tc.wantStatus)
 			}
 		}
 	}
 
-	// Control surface: root GET/HEAD, legitimate registration, and scattered
-	// failures below threshold do not ban; repeated failures at threshold do.
-	ctlGuard := NewScanGuard(ScanGuardConfig{
-		Surface:   ScanSurfaceControl,
-		Logger:    newTestScanLogger(nil),
-		Threshold: defaultScanControlThreshold,
-		Now:       func() time.Time { return now },
-	})
-	ctlHandler := ctlGuard.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	ctlGuard := newScanGuard(scanSurfaceControl, newTestScanLogger(nil), nil, nil)
+	ctlGuard.now = func() time.Time { return now }
+	ctlInnerCalls := 0
+	ctlHandler := ctlGuard.wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		ctlInnerCalls++
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == protocol.ControlAPIPrefix+"/register":
 			if r.Header.Get("X-Test-Status") == "403" {
@@ -263,7 +307,7 @@ func TestScanGuardNormalTrafficAndClassification(t *testing.T) {
 		}
 	}))
 
-	// Repeated GET / and HEAD / on control do not trigger a ban.
+	// Repeated root GET / on control does not ban.
 	for i := 0; i < 15; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/", nil)
 		req.RemoteAddr = "203.0.113.51:43001"
@@ -274,11 +318,20 @@ func TestScanGuardNormalTrafficAndClassification(t *testing.T) {
 		}
 	}
 
-	// Pre-handler high-confidence probe on control must not double-count with 404.
+	// Pre-handler high-confidence probe on control is rejected immediately with
+	// generic JSON 404 without invoking inner handler or double-counting.
+	beforeProbe := ctlInnerCalls
 	reqProbe := httptest.NewRequest(http.MethodGet, "/.env", nil)
 	reqProbe.RemoteAddr = "203.0.113.52:43002"
 	rwProbe := httptest.NewRecorder()
 	ctlHandler.ServeHTTP(rwProbe, reqProbe)
+	if rwProbe.Code != http.StatusNotFound || ctlInnerCalls != beforeProbe {
+		t.Fatalf("control probe status=%d innerDelta=%d, want 404 and 0", rwProbe.Code, ctlInnerCalls-beforeProbe)
+	}
+	var notFoundBody map[string]string
+	if err := json.Unmarshal(rwProbe.Body.Bytes(), &notFoundBody); err != nil || notFoundBody["error"] != "not found" {
+		t.Fatalf("unexpected control 404 body: %q", rwProbe.Body.String())
+	}
 	ctlGuard.mu.Lock()
 	rec := ctlGuard.entries["203.0.113.52"]
 	var gotCount, gotScore int
@@ -287,11 +340,11 @@ func TestScanGuardNormalTrafficAndClassification(t *testing.T) {
 	}
 	ctlGuard.mu.Unlock()
 	if gotCount != 1 || gotScore != scanWeightControlProbe {
-		t.Fatalf("control pre-handler probe count=%d score=%d, want count=1 score=%d", gotCount, gotScore, scanWeightControlProbe)
+		t.Fatalf("control probe count=%d score=%d, want 1 and %d", gotCount, gotScore, scanWeightControlProbe)
 	}
 
 	// Repeated control 403 registration failures allow brief retries and ban at threshold.
-	for i := 0; i < defaultScanControlThreshold; i++ {
+	for i := 0; i < scanControlThreshold; i++ {
 		req := httptest.NewRequest(http.MethodPost, protocol.ControlAPIPrefix+"/register", nil)
 		req.RemoteAddr = "203.0.113.53:43003"
 		req.Header.Set("X-Test-Status", "403")
@@ -305,11 +358,8 @@ func TestScanGuardNormalTrafficAndClassification(t *testing.T) {
 	reqNext.RemoteAddr = "203.0.113.53:43004"
 	rwNext := httptest.NewRecorder()
 	ctlHandler.ServeHTTP(rwNext, reqNext)
-	if rwNext.Code != http.StatusTooManyRequests {
-		t.Fatalf("control post-threshold status = %d, want 429", rwNext.Code)
-	}
-	if rwNext.Header().Get("Retry-After") == "" {
-		t.Fatal("control 429 missing Retry-After header")
+	if rwNext.Code != http.StatusTooManyRequests || rwNext.Header().Get("Retry-After") == "" {
+		t.Fatalf("control post-threshold status=%d retry-after=%q", rwNext.Code, rwNext.Header().Get("Retry-After"))
 	}
 	var errBody map[string]string
 	if err := json.Unmarshal(rwNext.Body.Bytes(), &errBody); err != nil || errBody["error"] != "too many requests" {
@@ -319,43 +369,38 @@ func TestScanGuardNormalTrafficAndClassification(t *testing.T) {
 
 func TestScanGuardExpiryIPv6AndResponseController(t *testing.T) {
 	now := time.Date(2026, 12, 12, 2, 0, 0, 0, time.UTC)
-	guard := NewScanGuard(ScanGuardConfig{
-		Surface:     ScanSurfaceWeb,
-		Logger:      newTestScanLogger(nil),
-		Threshold:   3,
-		Window:      2 * time.Minute,
-		BanDuration: 5 * time.Minute,
-		Now:         func() time.Time { return now },
-	})
-	handler := guard.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	guard := newScanGuard(scanSurfaceWeb, newTestScanLogger(nil), nil, nil)
+	guard.threshold = 3
+	guard.banDuration = 5 * time.Minute
+	guard.now = func() time.Time { return now }
+
+	handler := guard.wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		rw.WriteHeader(http.StatusOK)
 	}))
 
-	// IPv6 addresses in the same /64 share one counter and ban entry.
+	// IPv6 addresses in one /64 share a bucket: 404 before threshold, 429 at threshold.
 	for i := 1; i <= 3; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/%2e%2e/etc/passwd", nil)
 		req.RemoteAddr = "[2001:db8:abcd:1234::" + strconv.Itoa(i) + "]:50000"
 		rw := httptest.NewRecorder()
 		handler.ServeHTTP(rw, req)
-		want := http.StatusOK
+		want := http.StatusNotFound
 		if i == 3 {
 			want = http.StatusTooManyRequests
 		}
 		if rw.Code != want {
 			t.Fatalf("ipv6 probe %d: status = %d, want %d", i, rw.Code, want)
 		}
-		if i == 3 {
-			if got := rw.Header().Get("Retry-After"); got != "300" {
-				t.Fatalf("Retry-After = %q, want 300", got)
-			}
-			body := strings.ToLower(rw.Body.String())
-			if strings.Contains(body, "traversal") || strings.Contains(body, "scan") || strings.Contains(body, "threshold") {
-				t.Fatalf("429 response leaked classification rules: %q", rw.Body.String())
-			}
+		body := strings.ToLower(rw.Body.String())
+		if strings.Contains(body, "traversal") || strings.Contains(body, "scan") || strings.Contains(body, "threshold") {
+			t.Fatalf("reject response leaked classification rules: %q", rw.Body.String())
+		}
+		if i == 3 && rw.Header().Get("Retry-After") != "300" {
+			t.Fatalf("Retry-After = %q, want 300", rw.Header().Get("Retry-After"))
 		}
 	}
 
-	// Advance past ban expiry; the /64 prefix automatically unbans.
+	// Automatic unban once banDuration elapses.
 	now = now.Add(5 * time.Minute)
 	reqAfter := httptest.NewRequest(http.MethodGet, "/login", nil)
 	reqAfter.RemoteAddr = "[2001:db8:abcd:1234::99]:50001"
@@ -365,13 +410,12 @@ func TestScanGuardExpiryIPv6AndResponseController(t *testing.T) {
 		t.Fatalf("ipv6 request after ban expiry: status = %d, want 200", rwAfter.Code)
 	}
 
-	// Verify http.ResponseController.SetReadDeadline works through both Web and
-	// Control wrappers (including scanStatusObserver.Unwrap).
-	for _, surface := range []ScanSurface{ScanSurfaceWeb, ScanSurfaceControl} {
-		g := NewScanGuard(ScanGuardConfig{Surface: surface, Logger: newTestScanLogger(nil)})
+	// http.ResponseController.SetReadDeadline works through both surfaces.
+	for _, surface := range []string{scanSurfaceWeb, scanSurfaceControl} {
+		g := newScanGuard(surface, newTestScanLogger(nil), nil, nil)
 		rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 		deadline := now.Add(10 * time.Second)
-		wrapped := g.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		wrapped := g.wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			if err := http.NewResponseController(rw).SetReadDeadline(deadline); err != nil {
 				t.Errorf("%s SetReadDeadline error: %v", surface, err)
 			}
@@ -381,7 +425,7 @@ func TestScanGuardExpiryIPv6AndResponseController(t *testing.T) {
 		req.RemoteAddr = "127.0.0.1:50002"
 		wrapped.ServeHTTP(rec, req)
 		if len(rec.deadlines) != 1 || !rec.deadlines[0].Equal(deadline) {
-			t.Fatalf("%s SetReadDeadline was not forwarded: %+v", surface, rec.deadlines)
+			t.Fatalf("%s SetReadDeadline not forwarded: %+v", surface, rec.deadlines)
 		}
 	}
 }
@@ -389,45 +433,71 @@ func TestScanGuardExpiryIPv6AndResponseController(t *testing.T) {
 func TestScanGuardBoundsSanitizedLogsAndConcurrency(t *testing.T) {
 	now := time.Date(2026, 12, 12, 3, 0, 0, 0, time.UTC)
 	var logBuf bytes.Buffer
-	guard := NewScanGuard(ScanGuardConfig{
-		Surface:           ScanSurfaceWeb,
-		Logger:            newTestScanLogger(&logBuf),
-		Threshold:         2,
-		Window:            2 * time.Minute,
-		BanDuration:       10 * time.Minute,
-		MaxEntries:        4,
-		LogBurst:          3,
-		LogRefillInterval: time.Minute,
-		Now:               func() time.Time { return now },
-	})
-	handler := guard.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	guard := newScanGuard(scanSurfaceWeb, newTestScanLogger(&logBuf), nil, nil)
+	guard.threshold = 2
+	guard.maxEntries = 2
+	guard.logBurst = 5
+	guard.logRefillInterval = time.Minute
+	guard.now = func() time.Time { return now }
+
+	innerCalls := 0
+	handler := guard.wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		innerCalls++
 		rw.WriteHeader(http.StatusOK)
 	}))
 
-	// Ban one source, then flood more distinct IPs than MaxEntries.
-	for i := 0; i < 2; i++ {
-		req := httptest.NewRequest(http.MethodGet, "/.env?secret=SUPERSECRET_QUERY_VAL", strings.NewReader("body=SECRET_BODY"))
-		req.RemoteAddr = "203.0.113.1:52000"
-		req.Header.Set("Authorization", "Bearer SECRET_AUTH_TOKEN")
-		req.Header.Set("Cookie", "omc_session=SECRET_COOKIE_VAL")
-		req.Header.Set("User-Agent", "SECRET_UA_INPUT")
-		handler.ServeHTTP(httptest.NewRecorder(), req)
+	// Fill capacity completely with 2 active unexpired bans.
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
+		for i := 0; i < 2; i++ {
+			req := httptest.NewRequest(http.MethodGet, "/.env?secret=SUPERSECRET_QUERY_VAL", strings.NewReader("body=SECRET_BODY"))
+			req.RemoteAddr = ip + ":52000"
+			req.Header.Set("Authorization", "Bearer SECRET_AUTH_TOKEN")
+			req.Header.Set("Cookie", "omc_session=SECRET_COOKIE_VAL")
+			req.Header.Set("User-Agent", "SECRET_UA_INPUT")
+			rw := httptest.NewRecorder()
+			handler.ServeHTTP(rw, req)
+			want := http.StatusNotFound
+			if i == 1 {
+				want = http.StatusTooManyRequests
+			}
+			if rw.Code != want {
+				t.Fatalf("ban fill %s #%d: status = %d, want %d", ip, i+1, rw.Code, want)
+			}
+		}
 	}
-	for i := 2; i <= 12; i++ {
+
+	// Flood distinct new sources while table is full of active bans:
+	// - active bans must NOT be evicted early;
+	// - new sources hitting high-confidence probes must still be rejected 404.
+	for i := 3; i <= 12; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/wp-login.php?token=SECRET_TOKEN_"+strconv.Itoa(i), nil)
 		req.RemoteAddr = "203.0.113." + strconv.Itoa(i) + ":52000"
-		handler.ServeHTTP(httptest.NewRecorder(), req)
+		rw := httptest.NewRecorder()
+		handler.ServeHTTP(rw, req)
+		if rw.Code != http.StatusNotFound {
+			t.Fatalf("overflow probe %d: status = %d, want 404", i, rw.Code)
+		}
+	}
+	if innerCalls != 0 {
+		t.Fatalf("probes during full ban table invoked inner handler %d times", innerCalls)
 	}
 
 	guard.mu.Lock()
 	entryCount := len(guard.entries)
-	bannedPresent := guard.entries["203.0.113.1"] != nil && guard.entries["203.0.113.1"].banned
+	ban1 := guard.entries["203.0.113.1"] != nil && guard.entries["203.0.113.1"].banned
+	ban2 := guard.entries["203.0.113.2"] != nil && guard.entries["203.0.113.2"].banned
 	guard.mu.Unlock()
-	if entryCount > 4 {
-		t.Fatalf("entry count = %d, exceeds MaxEntries 4", entryCount)
+	if entryCount != 2 || !ban1 || !ban2 {
+		t.Fatalf("active bans displaced: entries=%d ban1=%v ban2=%v", entryCount, ban1, ban2)
 	}
-	if !bannedPresent {
-		t.Fatal("active ban was displaced by single-hit unbanned IPs")
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
+		req := httptest.NewRequest(http.MethodGet, "/login", nil)
+		req.RemoteAddr = ip + ":52001"
+		rw := httptest.NewRecorder()
+		handler.ServeHTTP(rw, req)
+		if rw.Code != http.StatusTooManyRequests {
+			t.Fatalf("active ban %s lost: status = %d, want 429", ip, rw.Code)
+		}
 	}
 
 	// Verify log sanitization and global burst cap.
@@ -437,10 +507,10 @@ func TestScanGuardBoundsSanitizedLogsAndConcurrency(t *testing.T) {
 			t.Fatalf("sanitized log leaked %q: %s", secret, logs)
 		}
 	}
-	if lines := strings.Count(strings.TrimSpace(logs), "\n") + 1; lines > 3 {
-		t.Fatalf("log lines = %d, exceeded LogBurst 3", lines)
+	if lines := strings.Count(strings.TrimSpace(logs), "\n") + 1; lines > 5 {
+		t.Fatalf("log lines = %d, exceeded logBurst 5", lines)
 	}
-	for _, expected := range []string{"surface=web", "source=203.0.113.1", "reason=sensitive_dotfile", "banned=true"} {
+	for _, expected := range []string{"surface=web", "source=203.0.113.1", "reason=sensitive_dotfile", "banned=true", "ban_skipped=capacity_full"} {
 		if !strings.Contains(logs, expected) {
 			t.Fatalf("structured log missing %q: %s", expected, logs)
 		}
@@ -453,25 +523,22 @@ func TestScanGuardBoundsSanitizedLogsAndConcurrency(t *testing.T) {
 		called++
 		rw.WriteHeader(http.StatusOK)
 	}))
-	for i := 0; i < defaultScanWebThreshold+2; i++ {
+	for i := 0; i < scanWebThreshold+2; i++ {
 		req := httptest.NewRequest(http.MethodGet, "/.env", nil)
-		req.RemoteAddr = "203.0.113.99:52001"
+		req.RemoteAddr = "203.0.113.99:52002"
 		rw := httptest.NewRecorder()
 		passthrough.ServeHTTP(rw, req)
 		if rw.Code != http.StatusOK {
 			t.Fatalf("disabled guard returned %d", rw.Code)
 		}
 	}
-	if called != defaultScanWebThreshold+2 {
-		t.Fatalf("disabled guard called inner %d times, want %d", called, defaultScanWebThreshold+2)
+	if called != scanWebThreshold+2 {
+		t.Fatalf("disabled guard called inner %d times, want %d", called, scanWebThreshold+2)
 	}
 
 	// Concurrent requests across goroutines remain safe.
-	concurrentGuard := NewScanGuard(ScanGuardConfig{
-		Surface: ScanSurfaceControl,
-		Logger:  newTestScanLogger(nil),
-	})
-	concurrentHandler := concurrentGuard.Wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	concurrentGuard := newScanGuard(scanSurfaceControl, newTestScanLogger(nil), nil, nil)
+	concurrentHandler := concurrentGuard.wrap(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		rw.WriteHeader(http.StatusNotFound)
 	}))
 	var wg sync.WaitGroup

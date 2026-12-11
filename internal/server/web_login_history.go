@@ -67,7 +67,7 @@ func (w *Web) recordAdminLogin(r *http.Request, username string, success bool) e
 		Device: device, Browser: browser, UserAgent: ua,
 		Fingerprint: hex.EncodeToString(sum[:]), FingerprintSource: source,
 	}
-	return w.srv.st.WithState(true, func(st *domain.State) error {
+	if err := w.srv.st.WithState(true, func(st *domain.State) error {
 		records := make([]domain.AdminLogin, 1, adminLoginLimit)
 		records[0] = record
 		n := len(st.AdminLogins)
@@ -76,7 +76,15 @@ func (w *Web) recordAdminLogin(r *http.Request, username string, success bool) e
 		}
 		st.AdminLogins = append(records, st.AdminLogins[:n]...)
 		return nil
-	})
+	}); err != nil {
+		return err
+	}
+	// Telegram notification is best effort and asynchronous; it must not delay
+	// or fail the login after the record is safely persisted.
+	if success && w.srv.tg != nil {
+		w.srv.tg.NotifyAdminLogin(record, metadata)
+	}
+	return nil
 }
 
 // Only explicitly trusted peers may supply forwarding headers. Walk from the

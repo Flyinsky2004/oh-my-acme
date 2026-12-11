@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/Flyinsky2004/oh-my-acme/internal/domain"
 	"github.com/go-telegram/bot"
 	"github.com/go-telegram/bot/models"
 )
@@ -112,6 +113,30 @@ func (t *TelegramController) send(ctx context.Context, b *bot.Bot, chatID int64,
 		return
 	}
 	t.sendRaw(ctx, b, chatID, text, markup)
+}
+
+// NotifyAdminLogin reports a successful Web administrator login to the
+// configured private chat. Delivery is asynchronous and best effort: the login
+// response never waits for Telegram, and a disabled, stopped or replaced bot
+// simply drops the message.
+func (t *TelegramController) NotifyAdminLogin(record domain.AdminLogin, metadata browserMetadata) {
+	if t == nil || t.srv == nil || t.srv.st == nil || t.srv.ctx == nil {
+		return
+	}
+	cfg := t.srv.st.State().Config
+	if !cfg.TelegramEnabled || cfg.TelegramChatID <= 0 {
+		return
+	}
+	t.mu.Lock()
+	b, running := t.activeBot, t.cancel != nil
+	t.mu.Unlock()
+	if b == nil || !running {
+		return
+	}
+	text := formatTelegramLogin(record, metadata)
+	t.srv.Go(func(parent context.Context) {
+		t.send(parent, b, cfg.TelegramChatID, text, nil)
+	})
 }
 
 // sendOnboarding is the only response permitted before a Chat ID is configured.

@@ -73,6 +73,51 @@ func formatTelegramAgent(agent *domain.Agent) string {
 	return fmt.Sprintf("Agent：%s\n地址：%s:%d\n状态：%s\n版本：%s\n平台：%s\n最近在线：%s\n身份到期：%s", agent.Name, agent.Address, agent.Port, telegramAgentStatusLabel(agent.Status), version, platform, lastSeen, expires)
 }
 
+// formatTelegramLogin renders a successful administrator login for the bot's
+// configured private chat. The record carries IP, device, browser, fingerprint
+// and User-Agent; metadata adds the environment the browser reported.
+func formatTelegramLogin(record domain.AdminLogin, metadata browserMetadata) string {
+	text := fmt.Sprintf("后台登录通知\n用户名：%s\n时间：%s\n来源 IP：%s\n设备：%s\n浏览器：%s\n浏览器指纹：%s\n指纹来源：%s",
+		record.Username,
+		record.Time.UTC().Format("2006-01-02 15:04:05 UTC"),
+		record.IP,
+		record.Device,
+		record.Browser,
+		record.Fingerprint,
+		record.FingerprintSource,
+	)
+	if record.UserAgent != "" {
+		text += "\nUser-Agent：" + record.UserAgent
+	}
+	if env := telegramBrowserEnvironment(metadata); env != "" {
+		text += "\n浏览器环境：" + env
+	}
+	return text
+}
+
+func telegramBrowserEnvironment(metadata browserMetadata) string {
+	parts := make([]string, 0, 6)
+	if metadata.Platform != "" {
+		parts = append(parts, "系统 "+metadata.Platform)
+	}
+	if metadata.Language != "" {
+		parts = append(parts, "语言 "+metadata.Language)
+	}
+	if metadata.Timezone != "" {
+		parts = append(parts, "时区 "+metadata.Timezone)
+	}
+	if metadata.Screen != "" {
+		parts = append(parts, "屏幕 "+metadata.Screen)
+	}
+	if metadata.Cores > 0 {
+		parts = append(parts, fmt.Sprintf("CPU %d 核", metadata.Cores))
+	}
+	if metadata.Touch > 0 {
+		parts = append(parts, fmt.Sprintf("触控点 %d", metadata.Touch))
+	}
+	return strings.Join(parts, "；")
+}
+
 func telegramCredentialsText(credentials []*domain.CloudflareCredential) string {
 	if len(credentials) == 0 {
 		return "Cloudflare 凭据\n暂无凭据。"

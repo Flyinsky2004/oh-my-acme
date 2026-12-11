@@ -6,7 +6,7 @@ TAILWIND := ./node_modules/.bin/tailwindcss
 WEB_CSS_SOURCE := internal/server/web/styles/app.css
 WEB_CSS_OUTPUT := internal/server/web/static/app.css
 
-.PHONY: all build build-server build-agent test vet fmt clean web-css web-css-watch web-css-check
+.PHONY: all build build-server build-agent test vet fmt clean web-css web-css-watch web-css-check whitespace-check
 
 all: build test vet
 
@@ -43,6 +43,9 @@ web-css-check:
 		echo "$(WEB_CSS_OUTPUT) is stale; run 'make web-css'"; \
 		exit 1; \
 	fi
+
+whitespace-check:
+	verification/whitespace/check.sh
 
 clean:
 	rm -rf $(BIN_DIR) dist

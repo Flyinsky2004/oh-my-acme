@@ -36,29 +36,12 @@ Web 总览遍历证书，证书日志先取证书再按部署目标查询 Agent 
 
 ## 复跑
 
-在含本次基准文件的仓库根目录运行。基线命令仅通过 overlay 替换 `internal/store/store.go`，其中的 `Store.State()` 来自基线提交。两端使用同一份当前基准文件、同一份领域类型和相同的测试参数。Python 临时目录在命令退出时自动清理。
+在仓库根目录运行 [bench_store_state.py](../verification/performance/bench_store_state.py)。脚本仅通过 overlay 替换 `internal/store/store.go` 的 `Store.State()`，其余文件与当前工作区一致；`--count` 控制样本数，`--ref` 更换基线提交。临时目录由脚本创建并在退出时清理。
 
 ```sh
-GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOMAXPROCS=10 TZ=UTC python3 - <<'PY'
-import json
-from pathlib import Path
-import subprocess
-import tempfile
-
-source = Path.cwd() / "internal/store/store.go"
-with tempfile.TemporaryDirectory(prefix="oma-state-baseline-") as tmp:
-    baseline = Path(tmp) / "store.go"
-    overlay = Path(tmp) / "overlay.json"
-    baseline.write_bytes(subprocess.check_output([
-        "git", "show", "c1f5bcfc37a72c6ce3df9b36bf3374e4bf9695dd:internal/store/store.go",
-    ]))
-    overlay.write_text(json.dumps({"Replace": {str(source): str(baseline)}}))
-    subprocess.run([
-        "go", "test", f"-overlay={overlay}", "-run", "^$", "-bench", "^BenchmarkStoreState$",
-        "-benchmem", "-count=3", "./internal/store",
-    ], check=True)
-PY
-GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off GOMAXPROCS=10 TZ=UTC go test -run '^$' -bench '^BenchmarkStoreState$' -benchmem -count=3 ./internal/store
+python3 verification/performance/bench_store_state.py
+python3 verification/performance/bench_store_state.py --count 1   # 快速核对
+python3 verification/performance/bench_store_state.py --ref <commit>
 ```
 
 ### 基线原始输出

@@ -3,71 +3,20 @@
 ## 1. 口径
 
 - 基线提交：`c1f5bcfc37a72c6ce3df9b36bf3374e4bf9695dd`。任务开始时 `HEAD` 与该提交一致。
-- 行数口径：每个文件用 `awk 'END {print NR}'` 统计物理行；最后一行为无换行结尾时同样计 1 行。所有分组使用同一口径。
-- 主指标（手写生产源）：`go_prod` + `shell` + `templates` + `js_native` + `css_hand`。
-  - `go_prod`：Git 跟踪的 `.go`，排除 `_test.go`。
-  - `shell`：全部 `.sh`。
-  - `templates`：`internal/server/web/templates/*.html`。
-  - `js_native`：`internal/server/web/static/*.js`，排除 vendored `htmx.min.js`。
-  - `css_hand`：`internal/server/web/styles/*.css`。
-- 单列分组：`go_test`（Go 测试）、`js_test`（`internal/server/web/tests/*.cjs`）、`css_gen`（生成的 `internal/server/web/static/app.css`）、`vendor`（`htmx.min.js`）、`lock`（`package-lock.json`、`go.sum`）、`docs`（`*.md`）、`other`（Makefile、package.json、go.mod、.gitignore、CI、示例配置）。
-- 另报 `all_text`：上述所有 Git 跟踪文本文件之和，含测试、生成物、vendored、锁文件和文档。当前无二进制跟踪文件；`htmx.min.js` 为压缩文本，按 1 个物理行计。
-- 当前值统计工作区内容：`git ls-files` 加上尚未跟踪的本文件（若已提交则自动去重）。本轮改动未提交，`HEAD` 仍等于基线。
+- 分组、行数口径与主指标定义见 [count_lines.py](../verification/code-size/count_lines.py)；`python3 verification/code-size/count_lines.py --help` 会打印同一份定义。
+- 主指标（手写生产源）：`go_prod + shell + templates + js_native + css_hand`。
+- `all_text` 为所有统计文件之和，含测试、生成物、vendored、锁文件和文档。
+- `--worktree` 统计已跟踪文件与未忽略的新文件；本轮改动未提交，`HEAD` 仍等于基线。
 
 ## 2. 可复跑命令
 
 ```sh
-base=c1f5bcfc37a72c6ce3df9b36bf3374e4bf9695dd
-
-classify() {
-  case "$1" in
-    *_test.go) echo go_test ;;
-    *.go) echo go_prod ;;
-    *.sh) echo shell ;;
-    internal/server/web/templates/*.html) echo templates ;;
-    internal/server/web/static/htmx.min.js) echo vendor ;;
-    internal/server/web/static/*.js) echo js_native ;;
-    internal/server/web/tests/*.cjs) echo js_test ;;
-    internal/server/web/styles/*.css) echo css_hand ;;
-    internal/server/web/static/app.css) echo css_gen ;;
-    package-lock.json|go.sum) echo lock ;;
-    *.md) echo docs ;;
-    *) echo other ;;
-  esac
-}
-
-count_rev() {
-  git ls-tree -r --name-only "$1" | while IFS= read -r f; do
-    n=$(git show "$1:$f" | awk 'END {print NR}')
-    printf '%s\t%d\t%s\n' "$(classify "$f")" "$n" "$f"
-  done
-}
-
-count_worktree() {
-  { git ls-files
-    [ -f docs/code-reduction.md ] && echo docs/code-reduction.md
-    [ -f internal/server/telegram_render_equivalence_test.go ] && echo internal/server/telegram_render_equivalence_test.go
-  } | sort -u | while IFS= read -r f; do
-    n=$(awk 'END {print NR}' "$f")
-    printf '%s\t%d\t%s\n' "$(classify "$f")" "$n" "$f"
-  done
-}
-
-summarize() {
-  awk -F'\t' '{n[$1]+=$2; c[$1]++} END {for (k in n) printf "%-9s %6d lines %3d files\n", k, n[k], c[k]}' | sort
-}
-
-count_rev "$base" | summarize       # 基线
-count_worktree | summarize          # 当前工作区
-count_worktree | awk -F'\t' '$1=="go_prod"||$1=="shell"||$1=="templates"||$1=="js_native"||$1=="css_hand"{s+=$2} END{print "production", s}'
-count_worktree | awk -F'\t' '{s+=$2} END{print "all_text", s}'
+python3 verification/code-size/count_lines.py --rev c1f5bcfc37a72c6ce3df9b36bf3374e4bf9695dd
+python3 verification/code-size/count_lines.py --worktree
+python3 verification/code-size/count_lines.py --worktree --by-dir
 ```
 
-如需按目录拆分 Go 生产代码：
-
-```sh
-count_worktree | awk -F'\t' '$1=="go_prod"{split($3,p,"/"); d=p[1]"/"p[2]; s[d]+=$2} END{for (d in s) print d, s[d]}' | sort -k2 -rn
-```
+第 3 节数字是当时的快照；复跑会包含之后新增的文件。
 
 ## 3. 实测统计
 

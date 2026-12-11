@@ -9,6 +9,8 @@ dist/
 *.test
 *.out
 coverage.*
+__pycache__/
+*.pyc
 
 # Local runtime data, config, private keys, credentials — never commit
 .oh-my-acme-server/

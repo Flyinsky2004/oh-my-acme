@@ -11,7 +11,7 @@
 **验收未跟踪文件的空白时，要区分 `git diff --no-index` 的差异状态与检查诊断。**
 - 2026-12-11 删减、性能和不变量三个任务各自首次补查未跟踪文件时，在 `set -e` 下把与 `/dev/null` 比较的正常差异状态 1 当成失败。删减验收因而未进入计数步骤，另两路未检查后续文件。无项目 issue。
 - 修复的 commit：无。三路调整命令并重跑各自验收，新增文件均无空白诊断，删减计数复算通过。
-- Done right: 跟踪文件用 `git diff --check <基线>`。新增文件逐个捕获 `git diff --no-index --check /dev/null "$path"` 的输出及状态，接受无诊断的 0 或 1，并核对检查列表是否执行完。
+- Done right: 运行 `verification/whitespace/check.sh`；脚本对跟踪改动与未跟踪文件分别检查，接受无诊断的 0 或 1 差异状态，诊断时退出非零。
 - Seen 3× (2026-12-11, 2026-12-11, 2026-12-11).
 
 **对外说明状态码等具体行为前，先核对实际实现或响应，不能凭常见模式推断。**
@@ -29,7 +29,7 @@
 **用专属临时目录的生命周期管理基准 overlay 和编译缓存。**
 - 2026-12-11 性能任务准备 Go 基线 overlay 时的 `rm -f` 清理钩子，以及不变量任务准备 Python 缓存时的 `rm -rf` 清理钩子，分别使工具拒绝启动对应命令，首轮基准与编译都未运行。无项目 issue。
 - 修复的 commit：基准复跑命令随 `af32fe0` 交付。Python 编译在同轮改用临时目录包装后通过，无单独项目提交。
-- Done right: 用 `tempfile.TemporaryDirectory` 托管 overlay 或 `PYTHONPYCACHEPREFIX`，只把临时路径传给对应子进程。Go 基准通过 `git show` 和 `-overlay` 复用同一夹具；模型验收后核对交付目录中无缓存。
+- Done right: 用 `tempfile.TemporaryDirectory` 托管 overlay 或 `PYTHONPYCACHEPREFIX`，只把临时路径传给对应子进程。基准复跑已编码为 `verification/performance/bench_store_state.py`；模型验收后核对交付目录中无缓存。
 - Seen 2× (2026-12-11, 2026-12-11).
 
 **设计代表性性能夹具前，核对真实写入路径的集合上限。**

@@ -481,6 +481,26 @@ func TestHTTP01PresentRefusesWritableExistingDir(t *testing.T) {
 	}
 }
 
+func TestHTTP01CleanupRefusesWritableDirectory(t *testing.T) {
+	webroot := t.TempDir()
+	a := newHTTP01TestAgent(t, webroot)
+	code, _ := callHTTP01(t, a, http01Request(http01ActionPresent, http01TestToken, http01TestKeyAuth))
+	if code != http.StatusOK {
+		t.Fatalf("present: %d", code)
+	}
+	path := http01FilePath(webroot, http01TestToken)
+	if err := os.Chmod(filepath.Dir(path), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	code, _ = callHTTP01(t, a, http01Request(http01ActionCleanup, http01TestToken, http01TestKeyAuth))
+	if code != http.StatusConflict {
+		t.Fatalf("cleanup in untrusted directory: %d", code)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != http01TestKeyAuth {
+		t.Fatal("cleanup changed a file in an untrusted directory")
+	}
+}
+
 func TestHTTP01RejectsInvalidRequests(t *testing.T) {
 	webroot := t.TempDir()
 	a := newHTTP01TestAgent(t, webroot)
@@ -581,6 +601,7 @@ func TestNewDisablesInvalidHTTP01Webroot(t *testing.T) {
 	base := func(t *testing.T) Config {
 		dir := t.TempDir()
 		return Config{
+			AgentID:      "agent-http01",
 			CertDir:      filepath.Join(dir, "certs"),
 			CertFile:     filepath.Join(dir, "agent.crt"),
 			KeyFile:      filepath.Join(dir, "agent.key"),

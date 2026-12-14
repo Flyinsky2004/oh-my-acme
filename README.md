@@ -2,7 +2,7 @@
 
 单用户自用的 ACME 证书集中管理工具 —— 轻量、接近 `acme.sh` 的使用方式。
 
-- **Server**：通过 Web UI 统一申请、续期通配符证书，并下发给多台 Agent。
+- **Server**：通过 Web UI 统一申请、续期通配符和公网 IP 证书，并下发给多台 Agent。
 - **Agent**：安装到目标服务器，接收证书、原子替换、校验 Nginx 配置并 `reload`。
 
 ## 特性
@@ -51,7 +51,7 @@ Server 与 Agent 都需要升级到包含 IP 签发与 `http01_webroot` 支持�
 sudo ./install-agent.sh -version vX.Y.Z
 ```
 
-将 `vX.Y.Z` 替换为实际版本号（例如 `v0.2.0`），不要保留尖括号。
+将 `vX.Y.Z` 替换为包含 IP 证书功能的实际发布版本号。
 
 ### 2. 创建专用 Webroot
 
@@ -128,8 +128,8 @@ sudo rm -f "/var/lib/oh-my-acme/http01/.well-known/acme-challenge/$name"
 
 首次部署前这台机器还没有证书文件，此时先不要配置 443 证书行，否则 `nginx -t` 会失败。
 
-1. 在 Web 选择新建证书的 IP / Agent 入口，根域名填写这台机器的实际对外公网地址（规范裸 IP，不带协议、方括号、端口或 CIDR），确认签发会自动下发到本机，再用预发布（staging）CA 试签。
-2. 预发布证书只验证流程，浏览器和多数客户端不信任；流程确认后再改用生产 CA 签发。
+1. 在 Agent 列表点击「申请 IP 证书」，或从「新建证书」切换到 IP 证书并选择一台 Agent。在「公网 IP」中确认实际对外的 IPv4 或 IPv6 地址，不带协议、方括号、端口或 CIDR。选择 Let's Encrypt 目录，保存后到证书列表点击「签发」并确认目标。
+2. 预发布（staging）证书也会自动下发，浏览器不信任它。只在未承载正式 HTTPS 流量的目标上试签。验证通过后，编辑同一条证书记录，改选生产 CA，保存并再次签发。已签发记录不能更换 IP 或目标 Agent。
 3. 签发成功后 Agent 自动写入 `cert_dir/<公网IP>/`，默认即 `/opt/oh-my-acme-agent/certs/<公网IP>/` 下的 `fullchain.pem`、`privkey.pem` 等文件。
 4. 此时再添加 443 配置并手动检查一次：
 

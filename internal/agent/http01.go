@@ -193,17 +193,17 @@ func (a *Agent) ensureHTTP01Dir() error {
 		if err := validateHTTP01Dir(fi); err != nil {
 			return err
 		}
-		if fi.Mode().Perm()&0o022 != 0 {
-			return &http01ConflictError{"HTTP-01 webroot directory is writable by untrusted users"}
-		}
 	}
 	return nil
 }
 
-// validateHTTP01Dir rejects symlinks and other non-directories.
+// validateHTTP01Dir protects both publication and cleanup.
 func validateHTTP01Dir(fi os.FileInfo) error {
 	if !fi.IsDir() {
 		return &http01ConflictError{"HTTP-01 webroot contains a non-directory path component"}
+	}
+	if fi.Mode().Perm()&0o022 != 0 {
+		return &http01ConflictError{"HTTP-01 webroot directory is writable by untrusted users"}
 	}
 	return nil
 }

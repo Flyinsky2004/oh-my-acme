@@ -122,12 +122,6 @@
 - Done right: 工具输入和临时文件中只写普通虚构值或运行时生成值；需要占位时使用不含敏感前缀的普通文本。
 - Seen 1× (2026-12-12).
 
-**源码中出现来源不明的占位样式令牌时，先按可疑文本隔离清除再继续，复盘只写现象。**
-- 2026-12-14 IP 证书任务在 `internal/agent/http01.go` 的注释与字符类写入阶段出现来源不明的占位样式令牌，文件读取曾显示为疑似替换值；是否真正发生替换、替换来源均待查。提交前整文件重写为普通 ASCII 描述与显式字节范围校验，未进入 Git。无项目 issue。
-- 修复的 commit：无（提交前清除，未进入提交）。
-- Done right: 写入后用只输出文件名或长度的命令核对；发现可疑内容立即重写并复查；复盘只记录现象与待查项，不推断工具行为。
-- Seen 1× (2026-12-14).
-
 **把验证通过的 PEM 块写到同一个文件前，重新编码各块以保留分隔换行。**
 - 2026-12-12 P-384 Agent 迁移的未提交初稿直接把请求中的证书 PEM 拼到私钥前。证书块可以在文件末尾结束且没有换行，直接拼接会把两个 PEM 边界放在同一行，导致重启无法读取已切换的身份。由实现审阅发现，无项目 issue。
 - 修复的 commit：`c392b5e`。
@@ -177,31 +171,25 @@
 - Seen 1× (2026-12-14).
 
 **判断测试字面量是否发生替换时，先用 Git 对象核实原值。**
-- 2026-12-14 的 IP 签发任务在 `4e49678` 误把测试样例记成未知值，导致历史条目次数多计一次。具体显示差异来源待查，未发现凭据泄露证据。
-- 修复的 commit：待定位，本轮对照本地修订前后的测试文件，恢复原条目与原次数。
+- 2026-12-14 的 IP 签发任务在 `4e49678` 误把测试样例记成未知值，导致历史条目次数多计一次。具体显示差异来源待查，未发现凭据泄露证据。另一次在 `c4bb1a5` 中对 Agent HTTP-01 注释与字符类的显示异常也直接归因于工具替换，原草稿未提交，实际原因待查。
+- 修复的 commit：`5b86dcb`，本轮对照本地修订前后的测试文件，恢复原条目与原次数。Agent 分支在 `b1910b7` 更正归因。
 - Done right: 逐项比较 `b7d652f` 与 `ed8895f` 的测试字面量。三处修改均只把虚构的 good-token 换成 adapter-token，其他内容一致。未核对前不将显示异常归因为文件被改写。
-- Seen 1× (2026-12-14).
+- Seen 2× (2026-12-14, 2026-12-14).
 
 **可选功能的无效配置只能禁用该功能，不能阻止 Agent 启动或影响既有域名部署。**
 - 2026-12-14 验收发现提交 `c4bb1a5` 的 `New` 对无效 `http01_webroot` 直接返回错误，Agent 无法启动，违背 SPEC 第 4 节“非法配置也要在发布前失败且不影响旧域名服务”的要求。
 - 修复的 commit：`b1910b7`，`New` 记录不含路径的安全警告并仅禁用 HTTP-01，挑战请求保持固定的 409。
-- Done right: `TestNewDisablesInvalidHTTP01Webroot` 覆盖相对、非规范、缺失、普通文件、符号链接、组或其他用户可写的目录，均要求启动成功且请求返回 409；`TestInvalidHTTP01WebrootDoesNotAffectDeploy` 验证域名部署不受影响。构建级，仅编译未执行。
+- Done right: `TestNewDisablesInvalidHTTP01Webroot` 覆盖相对、非规范、缺失、普通文件、符号链接、组或其他用户可写的目录，均要求启动成功且请求返回 409。复审发现 `b1910b7` 的夹具漏填 AgentID 会先命中 403，已补齐匹配的身份（提交待定位）；`TestInvalidHTTP01WebrootDoesNotAffectDeploy` 验证域名部署不受影响。构建级，仅编译未执行。
 - Seen 1× (2026-12-14).
 
 **HTTP-01 清理要只读逐级校验固定目录；present 不修改已存在目录权限；部署目录要拒绝符号链接。**
-- 2026-12-14 验收发现 `c4bb1a5` 的 `cleanupHTTP01Challenge` 只 Lstat 最终路径，固定两层目录若是指向同一 Webroot 其他目录的符号链接会被跟随；`ensureHTTP01Dir` 会把已存在目录改成 0755，且未拒绝他人可写目录；`certificateDir` 只有词法检查，未拒绝 `cert_dir` 下的符号链接子目录。
-- 修复的 commit：`b1910b7`。
-- Done right: 清理用只读分级检查（缺失成功、不创建、不 chmod）；present 只对自建目录设置 0755，已存在目录拒绝组/其他用户可写且保持原权限；`certificateDir` 在部署前 Lstat 并拒绝符号链接或非目录。`TestHTTP01CleanupRefusesSymlinkedWellKnown`、`TestHTTP01CleanupRefusesSymlinkedChallengeSubdir`、`TestHTTP01CleanupMissingDoesNotCreateDirectories`、`TestHTTP01PresentDoesNotChangeExistingDirModes`、`TestHTTP01PresentRefusesWritableExistingDir`、`TestCertificateDirRejectsSymlinkedRoot` 与 `TestDeployRefusesSymlinkedIPDirectory` 覆盖。构建级，仅编译未执行。
+- 2026-12-14 验收发现 `c4bb1a5` 的 `cleanupHTTP01Challenge` 只 Lstat 最终路径，固定两层目录若是指向同一 Webroot 其他目录的符号链接会被跟随；`ensureHTTP01Dir` 会把已存在目录改成 0755，且未拒绝他人可写目录。`b1910b7` 初次修正仅在发布时校验写权限，清理时仍缺此检查；`certificateDir` 只有词法检查，未拒绝 `cert_dir` 下的符号链接子目录。
+- 修复的 commit：`b1910b7`，清理写权限补查的提交待定位。
+- Done right: 清理与发布共用目录权限检查，清理只读逐级检查（缺失成功、不创建、不 chmod），见 `TestHTTP01CleanupRefusesWritableDirectory`；present 只对自建目录设置 0755，已存在目录拒绝组/其他用户可写且保持原权限；`certificateDir` 在部署前 Lstat 并拒绝符号链接或非目录。`TestHTTP01CleanupRefusesSymlinkedWellKnown`、`TestHTTP01CleanupRefusesSymlinkedChallengeSubdir`、`TestHTTP01CleanupMissingDoesNotCreateDirectories`、`TestHTTP01PresentDoesNotChangeExistingDirModes`、`TestHTTP01PresentRefusesWritableExistingDir`、`TestCertificateDirRejectsSymlinkedRoot` 与 `TestDeployRefusesSymlinkedIPDirectory` 覆盖。构建级，仅编译未执行。
 - Seen 1× (2026-12-14).
 
 **对外文档的命令与操作指引要可直接执行，并区分证书地址与控制面地址。**
 - 2026-12-14 验收发现 `c4bb1a5` 的 README 自检命令在 `.well-known/acme-challenge` 未创建时 `tee` 失败；`-version <新版本>` 会被 shell 当成重定向；“修改 Agent 登记地址为公网地址”会误导用户改断 mTLS 管理地址；443 示例缺少无 SNI 时的默认主机说明，也未写 160 小时有效期与 staging/生产环境差异。
 - 修复的 commit：`b1910b7`。
 - Done right: 自检先 `install -d` 建两级目录并用唯一临时文件名，只删除自己创建的文件；版本示例写成 `vX.Y.Z` 并注明替换；公网地址只填证书表单，Agent 管理地址保持不变；443 示例使用 `default_server` 并说明无 SNI 选择逻辑与唯一性/冲突；补充 160 小时、staging 不受信任与生产环境注意；特性列表同步更新。
-- Seen 1× (2026-12-14).
-
-**复盘结论必须有证据；无法确认来源的现象只写现象并标待查，不能编造归因。**
-- 2026-12-14 验收指出上一轮把 `internal/agent/http01.go` 中的占位样式令牌直接归因为“工具环境展开”，没有证据支持；要求旧条目保留，新事件改写为现象描述。
-- 修复的 commit：无；本轮按验收意见重写条目并保留旧条目。
-- Done right: 只记录可复核的现象与待查项，不推断工具行为；旧条目原样保留，按同类事件规则另立条目。
 - Seen 1× (2026-12-14).

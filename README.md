@@ -9,6 +9,7 @@
 
 - Go 原生 ACME，支持通配符证书（`example.com` + `*.example.com`）
 - DNS-01 验证，Cloudflare（`CF_Token` / `CF_Zone_ID` / `CF_Account_ID`）
+- 公网 IPv4 / IPv6 证书：Agent 可选启用 HTTP-01 Webroot 发布与清理挑战文件（默认关闭）
 - 自动 / 手动续期，Agent 下发失败可在 Web UI 手动重试
 - 手动下发前可选择本次同步的目标 Agent，支持全选 / 取消全选；自动续期仍下发到全部配置目标
 - Web / Telegram 手动签发、下发前需确认域名与操作，下发确认中列明本次目标 Agent
@@ -47,8 +48,10 @@ Server 与 Agent 都需要升级到包含 IP 签发与 `http01_webroot` 支持�
 已有 Agent 升级沿用安装脚本，脚本会保留现有 `config.json`、身份和证书，不需要重新注册：
 
 ```bash
-sudo ./install-agent.sh -version <新版本>
+sudo ./install-agent.sh -version vX.Y.Z
 ```
+
+将 `vX.Y.Z` 替换为实际版本号（例如 `v0.2.0`），不要保留尖括号。
 
 ### 2. 创建专用 Webroot
 
@@ -75,7 +78,7 @@ sudo chmod 600 /opt/oh-my-acme-agent/config.json
 sudo systemctl restart oh-my-acme-agent
 ```
 
-路径必须是已存在的目录；相对路径、符号链接或普通文件会使 Agent 拒绝启动，不会回退到 `/var/www/html` 等默认目录。删除该字段即恢复关闭。
+路径必须是已存在、非符号链接、且组和其他用户不可写的目录。配置无效时 Agent 仍会正常启动：只禁用 HTTP-01 并在日志记录安全警告，挑战请求固定返回 `409`，已有域名证书的部署和续期不受影响；不会回退到 `/var/www/html` 等默认目录。删除该字段即恢复关闭。
 
 ### 4. Nginx 发布挑战
 
@@ -112,9 +115,11 @@ sudo nginx -t && sudo systemctl reload nginx
 可先放一个内容随机的临时文件，确认公网能读到确切内容（不要使用真实账号材料）：
 
 ```bash
-echo self-test-$(date +%s) | sudo tee /var/lib/oh-my-acme/http01/.well-known/acme-challenge/selftest
-curl -fsS http://203.0.113.10/.well-known/acme-challenge/selftest
-sudo rm /var/lib/oh-my-acme/http01/.well-known/acme-challenge/selftest
+sudo install -d -o root -g root -m 0755 /var/lib/oh-my-acme/http01/.well-known/acme-challenge
+name="selftest-$(date +%s)-$$"
+echo "self-test-$(date +%s)" | sudo tee "/var/lib/oh-my-acme/http01/.well-known/acme-challenge/$name"
+curl -fsS "http://203.0.113.10/.well-known/acme-challenge/$name"
+sudo rm -f "/var/lib/oh-my-acme/http01/.well-known/acme-challenge/$name"
 ```
 
 返回内容一致即通；返回 404、301/302 或另一个站点页面说明 `server` / `root` 配置不对。
@@ -130,8 +135,8 @@ sudo rm /var/lib/oh-my-acme/http01/.well-known/acme-challenge/selftest
 
 ```nginx
 server {
-    listen 443 ssl;
-    listen [::]:443 ssl;
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
     server_name 203.0.113.10;   # 替换为实际公网 IP
 
     ssl_certificate     /opt/oh-my-acme-agent/certs/203.0.113.10/fullchain.pem;
@@ -139,6 +144,8 @@ server {
     # 其余站点配置按原样保留
 }
 ```
+
+以 IP 直接访问时客户端通常不发送 SNI，Nginx 会选择该监听地址:端口上的默认虚拟主机，因此证书必须配置在 IP 对应的 443 默认主机上。同一 `listen` 地址:端口只能有一个 `default_server`；如果已有站点占用，先合并配置或调整现有默认主机，避免与已有 HTTPS 站点冲突。
 
 ```bash
 sudo nginx -t && sudo systemctl reload nginx
@@ -149,8 +156,9 @@ sudo nginx -t && sudo systemctl reload nginx
 说明与限制：
 
 - 纯 IP 证书不经过 DNS，本功能不需要也不使用 Cloudflare。
-- ACME 的 IP 证书属于短期证书，续期频率高于域名证书；Server 与 Agent 都需保持运行且版本支持 HTTP-01。
-- 注册时记录的是主控实际连接到的 Agent 来源；Agent 在 Web 中的登记地址如与实际对外地址不同，请先修改为实际公网地址再签发。
+- ACME 的 IP 证书有效期较短（Let's Encrypt 当前约 160 小时，以 CA 实际签发为准），续期频率高于域名证书；Server 与 Agent 都需保持运行且版本支持 HTTP-01。
+- 预发布（staging）CA 与生产环境的签发策略、速率限制不同：staging 证书不受浏览器信任，只用于验证 80 端口与 Webroot 全流程；确认后再切换生产 CA，并关注生产环境的续期频率与速率限制。
+- 签发时只在证书表单的 IP 地址中填写实际对外公网地址；不要修改 Agent 管理/注册地址，它是主控 mTLS 连接地址，改动会导致 Agent 失联。
 - 仅支持公网单播地址；内网、回环、链路本地、保留或文档地址不会被接受。
 - 部署复用域名证书的校验：单个匹配的 `iPAddress` SAN、证书时间、私钥匹配、用途、链和扩展；失败会回滚并保留旧文件。
 - 挑战只通过 80 端口的静态文件提供，控制端（默认 9123）保持私有，不要把 Agent 暴露到公网。

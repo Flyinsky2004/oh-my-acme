@@ -3,7 +3,6 @@ package agent
 import (
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -41,27 +40,35 @@ type http01ConflictError struct {
 
 func (e *http01ConflictError) Error() string { return e.message }
 
-// openHTTP01Webroot validates the configured webroot before the agent starts.
-// The directory must already exist, because the operator is expected to create
-// a trusted tree that the web server can read but not write.
+// openHTTP01Webroot validates the configured webroot before the agent opens
+// it. The directory must already exist, because the operator is expected to
+// create a trusted tree that the web server can read but not write. Errors are
+// fixed descriptions: the path and other configuration are never included.
 func openHTTP01Webroot(path string) (*os.Root, error) {
 	if !filepath.IsAbs(path) {
-		return nil, errors.New("webroot must be an absolute path")
+		return nil, errors.New("path is not absolute")
 	}
 	if filepath.Clean(path) != path {
-		return nil, errors.New("webroot must be a clean absolute path")
+		return nil, errors.New("path is not clean")
 	}
 	fi, err := os.Lstat(path)
 	if err != nil {
-		return nil, fmt.Errorf("webroot: %w", err)
+		return nil, errors.New("path is not accessible")
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return nil, errors.New("webroot must not be a symbolic link")
+		return nil, errors.New("path is a symbolic link")
 	}
 	if !fi.IsDir() {
-		return nil, errors.New("webroot must be a directory")
+		return nil, errors.New("path is not a directory")
 	}
-	return os.OpenRoot(path)
+	if fi.Mode().Perm()&0o022 != 0 {
+		return nil, errors.New("path is writable by group or other users")
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, errors.New("path cannot be opened")
+	}
+	return root, nil
 }
 
 // handleHTTP01 presents or cleans up one ACME HTTP-01 file. All response
@@ -155,31 +162,69 @@ func isURLSafeBase64(s string) bool {
 	return true
 }
 
-// ensureHTTP01Dir creates the two fixed directory levels when missing and
-// rejects symlinks or non-directories in their place. The levels are chmodded
-// so the web server can traverse them regardless of the process umask.
+const http01DirMode = 0o755
+
+// ensureHTTP01Dir creates missing fixed directory levels. Only directories
+// created here have their mode set; an existing level is never chmodded.
+// Existing levels must be plain, non-symlink directories that untrusted users
+// cannot write to.
 func (a *Agent) ensureHTTP01Dir() error {
 	for _, dir := range []string{".well-known", http01ChallengeDir} {
 		fi, err := a.http01Root.Lstat(dir)
 		if errors.Is(err, os.ErrNotExist) {
-			if mkErr := a.http01Root.Mkdir(dir, 0o755); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			mkErr := a.http01Root.Mkdir(dir, http01DirMode)
+			if mkErr == nil {
+				// Mkdir is subject to the process umask; set the final mode on
+				// the directory this agent just created.
+				if chmodErr := a.http01Root.Chmod(dir, http01DirMode); chmodErr != nil {
+					return chmodErr
+				}
+				continue
+			}
+			if !errors.Is(mkErr, os.ErrExist) {
 				return mkErr
 			}
+			// Lost a creation race to another writer: validate it read-only.
 			fi, err = a.http01Root.Lstat(dir)
 		}
 		if err != nil {
 			return err
 		}
-		if !fi.IsDir() {
-			return &http01ConflictError{"HTTP-01 webroot contains a non-directory path component"}
+		if err := validateHTTP01Dir(fi); err != nil {
+			return err
 		}
-		if fi.Mode().Perm()&0o755 != 0o755 {
-			if err := a.http01Root.Chmod(dir, 0o755); err != nil {
-				return err
-			}
+		if fi.Mode().Perm()&0o022 != 0 {
+			return &http01ConflictError{"HTTP-01 webroot directory is writable by untrusted users"}
 		}
 	}
 	return nil
+}
+
+// validateHTTP01Dir rejects symlinks and other non-directories.
+func validateHTTP01Dir(fi os.FileInfo) error {
+	if !fi.IsDir() {
+		return &http01ConflictError{"HTTP-01 webroot contains a non-directory path component"}
+	}
+	return nil
+}
+
+// checkHTTP01ChallengeDirReadOnly walks both fixed levels without creating,
+// chmodding, or following anything. A missing level means there is nothing to
+// clean.
+func (a *Agent) checkHTTP01ChallengeDirReadOnly() (bool, error) {
+	for _, dir := range []string{".well-known", http01ChallengeDir} {
+		fi, err := a.http01Root.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if err := validateHTTP01Dir(fi); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 // presentHTTP01Challenge publishes keyAuthorization under the token name. A
@@ -244,8 +289,16 @@ func (a *Agent) presentHTTP01Challenge(token, keyAuthorization string) error {
 
 // cleanupHTTP01Challenge removes only the named token when it is a regular
 // file whose content matches exactly. A missing target succeeds; anything
-// else is left untouched.
+// else is left untouched. The fixed directory levels are checked read-only:
+// cleanup never creates directories, changes modes, or traverses a symlink.
 func (a *Agent) cleanupHTTP01Challenge(token, keyAuthorization string) error {
+	exists, err := a.checkHTTP01ChallengeDirReadOnly()
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
 	name := http01ChallengeDir + "/" + token
 	fi, err := a.http01Root.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {

@@ -348,6 +348,139 @@ func TestHTTP01CleanupRefusesDirectoryTarget(t *testing.T) {
 	}
 }
 
+func TestHTTP01CleanupMissingDoesNotCreateDirectories(t *testing.T) {
+	webroot := t.TempDir()
+	a := newHTTP01TestAgent(t, webroot)
+
+	code, resp := callHTTP01(t, a, http01Request(http01ActionCleanup, http01TestToken, http01TestKeyAuth))
+	if code != http.StatusOK || !resp.Success {
+		t.Fatalf("cleanup of a missing token: status = %d, response = %+v", code, resp)
+	}
+	for _, path := range []string{
+		filepath.Join(webroot, ".well-known"),
+		filepath.Join(webroot, ".well-known", "acme-challenge"),
+	} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("cleanup must not create %s: %v", path, err)
+		}
+	}
+}
+
+func TestHTTP01CleanupRefusesSymlinkedWellKnown(t *testing.T) {
+	webroot := t.TempDir()
+	other := filepath.Join(webroot, "other")
+	challenge := filepath.Join(other, "acme-challenge")
+	if err := os.MkdirAll(challenge, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(challenge, http01TestToken)
+	if err := os.WriteFile(tokenPath, []byte(http01TestKeyAuth), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(webroot, ".well-known")); err != nil {
+		t.Fatal(err)
+	}
+	a := newHTTP01TestAgent(t, webroot)
+
+	code, resp := callHTTP01(t, a, http01Request(http01ActionCleanup, http01TestToken, http01TestKeyAuth))
+	if code != http.StatusConflict || resp.Success {
+		t.Fatalf("symlinked .well-known: status = %d, response = %+v", code, resp)
+	}
+	if data, err := os.ReadFile(tokenPath); err != nil || string(data) != http01TestKeyAuth {
+		t.Fatalf("file behind the symlink must be preserved: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(webroot, ".well-known")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink must be preserved: %v", err)
+	}
+}
+
+func TestHTTP01CleanupRefusesSymlinkedChallengeSubdir(t *testing.T) {
+	webroot := t.TempDir()
+	wellKnown := filepath.Join(webroot, ".well-known")
+	other := filepath.Join(webroot, "other-challenges")
+	if err := os.MkdirAll(wellKnown, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tokenPath := filepath.Join(other, http01TestToken)
+	if err := os.WriteFile(tokenPath, []byte(http01TestKeyAuth), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(wellKnown, "acme-challenge")); err != nil {
+		t.Fatal(err)
+	}
+	a := newHTTP01TestAgent(t, webroot)
+
+	code, resp := callHTTP01(t, a, http01Request(http01ActionCleanup, http01TestToken, http01TestKeyAuth))
+	if code != http.StatusConflict || resp.Success {
+		t.Fatalf("symlinked acme-challenge: status = %d, response = %+v", code, resp)
+	}
+	if data, err := os.ReadFile(tokenPath); err != nil || string(data) != http01TestKeyAuth {
+		t.Fatalf("file behind the symlink must be preserved: %v", err)
+	}
+	if fi, err := os.Lstat(filepath.Join(wellKnown, "acme-challenge")); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink must be preserved: %v", err)
+	}
+}
+
+func TestHTTP01PresentDoesNotChangeExistingDirModes(t *testing.T) {
+	webroot := t.TempDir()
+	wellKnown := filepath.Join(webroot, ".well-known")
+	challenge := filepath.Join(wellKnown, "acme-challenge")
+	if err := os.MkdirAll(challenge, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{wellKnown, challenge} {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := newHTTP01TestAgent(t, webroot)
+
+	code, resp := callHTTP01(t, a, http01Request(http01ActionPresent, http01TestToken, http01TestKeyAuth))
+	if code != http.StatusOK || !resp.Success {
+		t.Fatalf("present with existing directories: status = %d, response = %+v", code, resp)
+	}
+	for _, dir := range []string{wellKnown, challenge} {
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o700 {
+			t.Fatalf("%s mode = %o, want 700 (existing modes must not be changed)", dir, fi.Mode().Perm())
+		}
+	}
+}
+
+func TestHTTP01PresentRefusesWritableExistingDir(t *testing.T) {
+	webroot := t.TempDir()
+	wellKnown := filepath.Join(webroot, ".well-known")
+	if err := os.MkdirAll(wellKnown, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wellKnown, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	a := newHTTP01TestAgent(t, webroot)
+
+	code, resp := callHTTP01(t, a, http01Request(http01ActionPresent, http01TestToken, http01TestKeyAuth))
+	if code != http.StatusConflict || resp.Success {
+		t.Fatalf("writable existing directory: status = %d, response = %+v", code, resp)
+	}
+	fi, err := os.Stat(wellKnown)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o777 {
+		t.Fatalf("existing directory mode = %o, want an unchanged 777", fi.Mode().Perm())
+	}
+	if _, err := os.Lstat(http01FilePath(webroot, http01TestToken)); !os.IsNotExist(err) {
+		t.Fatalf("no challenge file may be written: %v", err)
+	}
+}
+
 func TestHTTP01RejectsInvalidRequests(t *testing.T) {
 	webroot := t.TempDir()
 	a := newHTTP01TestAgent(t, webroot)
@@ -444,7 +577,7 @@ func TestHTTP01RejectsOversizedAndMalformedBodies(t *testing.T) {
 	}
 }
 
-func TestNewRejectsInvalidHTTP01Webroot(t *testing.T) {
+func TestNewDisablesInvalidHTTP01Webroot(t *testing.T) {
 	base := func(t *testing.T) Config {
 		dir := t.TempDir()
 		return Config{
@@ -454,9 +587,13 @@ func TestNewRejectsInvalidHTTP01Webroot(t *testing.T) {
 			ServerCAFile: filepath.Join(dir, "ca.crt"),
 		}
 	}
-	newAgent := func(t *testing.T, cfg Config) error {
-		_, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		return err
+	newAgent := func(t *testing.T, cfg Config) *Agent {
+		t.Helper()
+		a, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatalf("New must not fail for an optional invalid webroot: %v", err)
+		}
+		return a
 	}
 
 	tests := []struct {
@@ -480,13 +617,35 @@ func TestNewRejectsInvalidHTTP01Webroot(t *testing.T) {
 			}
 			return link
 		}},
+		{name: "group writable", webroot: func(t *testing.T) string {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o770); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}},
+		{name: "world writable", webroot: func(t *testing.T) string {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			return dir
+		}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := base(t)
 			cfg.HTTP01Webroot = tt.webroot(t)
-			if err := newAgent(t, cfg); err == nil {
-				t.Fatalf("New accepted invalid http01_webroot %q", cfg.HTTP01Webroot)
+			a := newAgent(t, cfg)
+			if a.http01Root != nil {
+				t.Fatal("invalid webroot must disable HTTP-01")
+			}
+			code, resp := callHTTP01(t, a, http01Request(http01ActionPresent, http01TestToken, http01TestKeyAuth))
+			if code != http.StatusConflict || resp.Success {
+				t.Fatalf("disabled endpoint: status = %d, response = %+v", code, resp)
+			}
+			if resp.AgentID != a.cfg.AgentID {
+				t.Fatalf("agent id = %q, want the local agent id", resp.AgentID)
 			}
 		})
 	}
@@ -494,12 +653,28 @@ func TestNewRejectsInvalidHTTP01Webroot(t *testing.T) {
 	t.Run("valid", func(t *testing.T) {
 		cfg := base(t)
 		cfg.HTTP01Webroot = t.TempDir()
-		a, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
-		if err != nil {
-			t.Fatalf("New rejected a valid webroot: %v", err)
-		}
+		a := newAgent(t, cfg)
 		if a.http01Root == nil {
 			t.Fatal("expected an open webroot root")
 		}
 	})
+}
+
+func TestInvalidHTTP01WebrootDoesNotAffectDeploy(t *testing.T) {
+	dir := t.TempDir()
+	a, err := New(Config{
+		CertDir:       dir,
+		CertFile:      filepath.Join(dir, "agent.crt"),
+		KeyFile:       filepath.Join(dir, "agent.key"),
+		ServerCAFile:  filepath.Join(dir, "ca.crt"),
+		HTTP01Webroot: "relative/webroot",
+	}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("New must keep running with an invalid optional webroot: %v", err)
+	}
+	a.nginxInstalled = false
+	resp := a.deploy(newTestChain(t, leafSpec{}).request("example.com"))
+	if !resp.Success {
+		t.Fatalf("domain deploy must be unaffected by the invalid webroot: %+v", resp)
+	}
 }

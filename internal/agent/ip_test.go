@@ -133,6 +133,43 @@ func TestCertificateDirStaysUnderCertDir(t *testing.T) {
 	}
 }
 
+func TestCertificateDirRejectsSymlinkedRoot(t *testing.T) {
+	certDir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(certDir, testPublicIPv4)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := certificateDir(certDir, testPublicIPv4); err == nil {
+		t.Fatal("expected a symlinked certificate directory to be rejected")
+	}
+	if _, err := certificateDir(certDir, testPublicIPv6); err != nil {
+		t.Fatalf("a missing certificate directory must remain acceptable: %v", err)
+	}
+}
+
+func TestDeployRefusesSymlinkedIPDirectory(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(dir, testPublicIPv4)); err != nil {
+		t.Fatal(err)
+	}
+	a := newTestAgent(t, dir, (&fakeRunner{}).run)
+	resp := a.deploy(newIPChain(t, []net.IP{net.ParseIP(testPublicIPv4)}, nil).request(testPublicIPv4))
+	if resp.Success {
+		t.Fatal("deploy must refuse a symlinked certificate directory")
+	}
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("deploy wrote through the symlink: %v", entries)
+	}
+	if fi, err := os.Lstat(filepath.Join(dir, testPublicIPv4)); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("symlink must be preserved: %v", err)
+	}
+}
+
 func TestVerifyCertMaterialAcceptsIPChains(t *testing.T) {
 	v4 := newIPChain(t, []net.IP{net.ParseIP(testPublicIPv4)}, nil)
 	if err := verifyCertMaterial(v4.request(testPublicIPv4)); err != nil {

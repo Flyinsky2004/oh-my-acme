@@ -4,6 +4,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -53,7 +54,9 @@ func looksLikeIPAddress(raw string) bool {
 }
 
 // certificateDir returns the certificate directory for a classified root and
-// refuses anything that could escape cert_dir.
+// refuses anything that could escape cert_dir. A symbolic link at the final
+// component is rejected before any write; a missing directory is fine and is
+// created by the deployment later.
 func certificateDir(certDir, root string) (string, error) {
 	canonical, _, err := classifyCertificateRoot(root)
 	if err != nil {
@@ -65,6 +68,19 @@ func certificateDir(certDir, root string) (string, error) {
 	dir := filepath.Join(certDir, canonical)
 	if filepath.Dir(dir) != filepath.Clean(certDir) {
 		return "", errors.New("certificate directory escapes cert_dir")
+	}
+	fi, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return dir, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("certificate directory is a symbolic link")
+	}
+	if !fi.IsDir() {
+		return "", errors.New("certificate directory is not a directory")
 	}
 	return dir, nil
 }

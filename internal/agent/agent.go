@@ -92,9 +92,13 @@ func New(cfg Config, log *slog.Logger) (*Agent, error) {
 	if cfg.HTTP01Webroot != "" {
 		root, err := openHTTP01Webroot(cfg.HTTP01Webroot)
 		if err != nil {
-			return nil, fmt.Errorf("config: http01_webroot: %w", err)
+			// An unusable optional webroot must never prevent the agent from
+			// starting or affect existing DNS certificate deployments. Disable
+			// only HTTP-01; requests then receive the fixed 409 response.
+			a.log.Warn("http01_webroot is invalid; HTTP-01 challenge support is disabled", "reason", err)
+		} else {
+			a.http01Root = root
 		}
-		a.http01Root = root
 	}
 	return a, nil
 }

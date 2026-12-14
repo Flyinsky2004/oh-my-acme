@@ -74,7 +74,13 @@ type IssueOptions struct {
 	AccountEmail string
 	KeyType      domain.KeyType
 	DNSSleepSecs int
-	Logf         func(format string, args ...any)
+	// IPAddress switches issuance to the IP (HTTP-01, shortlived profile) mode.
+	// When set, RootDomain must equal it and SAN must be empty.
+	IPAddress string
+	// HTTP01 presents and cleans up a single challenge on the target Agent.
+	// Required (and only used) in IP mode.
+	HTTP01 HTTP01Solver
+	Logf   func(format string, args ...any)
 }
 
 func (o IssueOptions) logf(format string, args ...any) {
@@ -85,9 +91,10 @@ func (o IssueOptions) logf(format string, args ...any) {
 
 // Issuer creates certificates for a single CA directory.
 type Issuer struct {
-	client *xacme.Client
-	dirURL string
-	s      *Service
+	client     *xacme.Client
+	dirURL     string
+	accountKey crypto.Signer
+	s          *Service
 }
 
 // NewIssuer builds an Issuer for a CA directory using a persisted account key.
@@ -102,8 +109,9 @@ func NewIssuer(log *slog.Logger, dirURL string, accountKey crypto.Signer) (*Issu
 			UserAgent:    userAgent,
 			HTTPClient:   &http.Client{Timeout: 30 * time.Second},
 		},
-		dirURL: dirURL,
-		s:      &Service{log: log},
+		dirURL:     dirURL,
+		accountKey: accountKey,
+		s:          &Service{log: log},
 	}, nil
 }
 
@@ -161,10 +169,14 @@ func (i *Issuer) register(ctx context.Context, email string) error {
 	return nil
 }
 
-// Issue runs the full DNS-01 issuance flow. It returns the certificate
-// material and the TXT records it created (so the caller can clean them up
-// even if a later step fails).
+// Issue runs the full DNS-01 issuance flow, or the IP/HTTP-01 flow when
+// opts.IPAddress is set. It returns the certificate material and the TXT
+// records it created (so the caller can clean them up even if a later step
+// fails).
 func (i *Issuer) Issue(ctx context.Context, opts IssueOptions) (issueResult, []dnsRecord, error) {
+	if opts.IPAddress != "" {
+		return i.issueIP(ctx, opts)
+	}
 	// Register account (idempotent for an existing key).
 	opts.logf("正在注册或加载 ACME 账户")
 	if err := i.register(ctx, opts.AccountEmail); err != nil {

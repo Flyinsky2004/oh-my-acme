@@ -174,8 +174,9 @@ func contains(vals []string, want string) bool {
 	return false
 }
 
-// buildCSR generates a private key and a CSR for the given SAN domains.
-func buildCSR(keyType domain.KeyType, san []string) (csrDER []byte, privKey any, resolved domain.KeyType, err error) {
+// generatePrivateKey creates a private key of the requested type, preserving
+// the EC/RSA options shared by DNS and IP issuance.
+func generatePrivateKey(keyType domain.KeyType) (any, domain.KeyType, error) {
 	switch keyType {
 	case domain.KeyTypeEC256, domain.KeyTypeEC384:
 		curve := elliptic.P256()
@@ -184,10 +185,9 @@ func buildCSR(keyType domain.KeyType, san []string) (csrDER []byte, privKey any,
 		}
 		key, err := ecdsa.GenerateKey(curve, rand.Reader)
 		if err != nil {
-			return nil, nil, keyType, err
+			return nil, keyType, err
 		}
-		csrDER, err = createCSR(key, san)
-		return csrDER, key, keyType, err
+		return key, keyType, nil
 	case domain.KeyTypeRSA2048, domain.KeyTypeRSA4096:
 		bits := 2048
 		if keyType == domain.KeyTypeRSA4096 {
@@ -195,34 +195,46 @@ func buildCSR(keyType domain.KeyType, san []string) (csrDER []byte, privKey any,
 		}
 		key, err := rsa.GenerateKey(rand.Reader, bits)
 		if err != nil {
-			return nil, nil, keyType, err
+			return nil, keyType, err
 		}
-		csrDER, err = createCSR(key, san)
-		return csrDER, key, keyType, err
+		return key, keyType, nil
 	default:
-		return nil, nil, keyType, fmt.Errorf("unsupported key type %s", keyType)
+		return nil, keyType, fmt.Errorf("unsupported key type %s", keyType)
 	}
+}
+
+// buildCSR generates a private key and a CSR for the given SAN domains.
+func buildCSR(keyType domain.KeyType, san []string) (csrDER []byte, privKey any, resolved domain.KeyType, err error) {
+	key, resolved, err := generatePrivateKey(keyType)
+	if err != nil {
+		return nil, nil, resolved, err
+	}
+	csrDER, err = createCSR(key, san)
+	return csrDER, key, resolved, err
 }
 
 func createCSR(key any, san []string) ([]byte, error) {
 	tmpl := &x509.CertificateRequest{
 		Subject:            pkix.Name{CommonName: san[0]},
 		DNSNames:           san,
-		SignatureAlgorithm: x509.SHA256WithRSA, // overridden for EC below
-	}
-	// Pick the correct signature algorithm per key type.
-	if ec, ok := key.(*ecdsa.PrivateKey); ok {
-		if ec.Curve == elliptic.P384() {
-			tmpl.SignatureAlgorithm = x509.ECDSAWithSHA384
-		} else {
-			tmpl.SignatureAlgorithm = x509.ECDSAWithSHA256
-		}
+		SignatureAlgorithm: signatureAlgorithmFor(key),
 	}
 	der, err := x509.CreateCertificateRequest(rand.Reader, tmpl, key)
 	if err != nil {
 		return nil, err
 	}
 	return der, nil
+}
+
+// signatureAlgorithmFor picks the CSR signature algorithm matching the key.
+func signatureAlgorithmFor(key any) x509.SignatureAlgorithm {
+	if ec, ok := key.(*ecdsa.PrivateKey); ok {
+		if ec.Curve == elliptic.P384() {
+			return x509.ECDSAWithSHA384
+		}
+		return x509.ECDSAWithSHA256
+	}
+	return x509.SHA256WithRSA
 }
 
 // splitAndMarshalChain takes the certificate chain DER returned by the ACME

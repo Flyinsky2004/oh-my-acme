@@ -231,9 +231,13 @@ func (s *Server) autoDeployIPAfterIssue(plan issuePlan) {
 func (s *Server) markIPAutoDeployFailed(certID, agentID, message string) {
 	now := time.Now()
 	recorded := false
-	_ = s.st.WithState(true, func(st *domain.State) error {
+	err := s.st.WithState(true, func(st *domain.State) error {
 		cert := st.Certificates[certID]
 		if cert == nil || cert.Kind != domain.CertificateKindIP {
+			return nil
+		}
+		// A manual retry may already own this deployment or have finished it.
+		if cert.DeployStatus == domain.StatusRunning || cert.DeployStatus == domain.StatusSuccess {
 			return nil
 		}
 		cert.DeployStatus = domain.StatusFailed
@@ -259,6 +263,12 @@ func (s *Server) markIPAutoDeployFailed(certID, agentID, message string) {
 		recorded = true
 		return nil
 	})
+	if err != nil {
+		if s.log != nil {
+			s.log.Error("persist IP deployment start failure", "cert_id", certID, "err", err)
+		}
+		return
+	}
 	if !recorded {
 		return
 	}
@@ -398,22 +408,8 @@ func (s *Server) commitIssuedVersion(plan issuePlan, v domain.CertificateVersion
 			if err := validateIPIssueBinding(*st, cert, plan.HTTP01Agent, plan.IPAddress); err != nil {
 				return fmt.Errorf("%w: %v", errIPTargetChanged, err)
 			}
-			if cert.Current != nil {
-				oldID = cert.Current.ID
-			}
-			cert.Current = &v
-			cert.IssueStatus = domain.StatusSuccess
-			cert.LastError = ""
-			cert.Deploys = map[string]*domain.AgentDeployState{}
-			// A new version has not been deployed yet. Keeping the previous
-			// success/failure status would wrongly describe this version.
+			// A fresh version cannot inherit the previous deployment result.
 			cert.DeployStatus = domain.StatusPending
-			if task := st.Tasks[plan.TaskID]; task != nil {
-				task.Status = domain.StatusSuccess
-				task.FinishedAt = time.Now()
-				task.Error = ""
-			}
-			return nil
 		}
 		if cert == nil {
 			return errNotFound

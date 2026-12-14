@@ -301,21 +301,11 @@ func validateIPIssueBinding(st domain.State, cert *domain.Certificate, expected 
 // management address/port, the certificate IP, and that versionID is still the
 // certificate's current version.
 func validateIPDeployRequest(st domain.State, cert *domain.Certificate, expected domain.Agent, versionID, expectedIP string) error {
-	if err := validateIPDeployBinding(st, cert, expected); err != nil {
+	if err := validateIPIssueBinding(st, cert, expected, expectedIP); err != nil {
 		return err
 	}
 	if cert.Current == nil || cert.Current.ID != versionID {
 		return errIPVersionChanged
-	}
-	if cert.RootDomain != expectedIP {
-		return errIPCertificateChanged
-	}
-	normalized, err := domain.NormalizePublicIP(cert.RootDomain)
-	if err != nil || normalized != expectedIP {
-		return errIPCertificateChanged
-	}
-	if len(cert.SanDomains) != 1 || cert.SanDomains[0] != expectedIP {
-		return errIPCertificateChanged
 	}
 	return nil
 }

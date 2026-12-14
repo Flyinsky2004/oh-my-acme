@@ -1045,3 +1045,27 @@ func TestIPMissingTargetFormAndRowDisableIssueDeploy(t *testing.T) {
 		}
 	}
 }
+
+func TestIPDeployStartFailureDoesNotOverwriteRetry(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedIPState(t, st)
+	srv := &Server{st: st, log: slog.Default()}
+	for _, status := range []domain.OperationStatus{domain.StatusRunning, domain.StatusSuccess} {
+		if err := st.Update(func(state *domain.State) error {
+			c := state.Certificates["cert-ip"]
+			c.Current = &domain.CertificateVersion{ID: "v1"}
+			c.DeployStatus = status
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		srv.markIPAutoDeployFailed("cert-ip", "agent1", "late failure")
+		c := st.State().Certificates["cert-ip"]
+		if c.DeployStatus != status || c.Deploys["agent1"] != nil {
+			t.Fatalf("late start failure overwrote %s retry", status)
+		}
+	}
+}

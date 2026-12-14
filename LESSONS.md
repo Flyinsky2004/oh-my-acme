@@ -226,6 +226,6 @@
 
 **发布新版本时必须清空旧的下发状态；自动下发启动失败要落成失败状态和日志，不能只写普通日志。**
 - `979639c` 发布新版本时只重置 `Deploys` 而保留旧 `DeployStatus`（可能仍是成功），自动下发启动失败仅写 `issueLog`/`slog`；2026-12-14 验收退回。
-- 修复的 commit：`0ecf8b2`，提取 `commitIssuedVersion` 在 IP 发布时置 `DeployStatus=pending`，新增 `autoDeployIPAfterIssue`/`markIPAutoDeployFailed` 持久化失败状态与下发日志。
-- Done right: `TestCommitIssuedVersionResetsDeployStateForIP`、`TestMarkIPAutoDeployFailedPersistsStateAndLog`、`TestAutoDeployIPAfterIssueRecordsStartFailure` 覆盖；构建级仅编译未执行。
+- 修复的 commit：`0ecf8b2`，提取 `commitIssuedVersion` 在 IP 发布时置 `DeployStatus=pending`，新增 `autoDeployIPAfterIssue`/`markIPAutoDeployFailed` 持久化失败状态与下发日志。复验发现该写入未检查事务错误且可能覆盖已开始的手工重试，同轮补查事务结果、跳过运行中和成功状态，提交待定位。
+- Done right: `TestCommitIssuedVersionResetsDeployStateForIP`、`TestMarkIPAutoDeployFailedPersistsStateAndLog`、`TestAutoDeployIPAfterIssueRecordsStartFailure`、`TestIPDeployStartFailureDoesNotOverwriteRetry` 覆盖；构建级仅编译未执行。
 - Seen 1× (2026-12-14).

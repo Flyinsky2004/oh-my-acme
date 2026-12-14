@@ -63,6 +63,10 @@ func installAgentDistFetch(t *testing.T, fetch func(context.Context, string) (ma
 	return &calls
 }
 
+// agentDistTestPin is the fake control-port pin that makes distribution
+// available in tests; production always computes it from the server identity.
+var agentDistTestPin = "sha256//" + strings.Repeat("A", 44)
+
 func newAgentDistTestServer(t *testing.T, cfg Config) *Server {
 	t.Helper()
 	return newAgentDistTestServerWithLog(t, cfg, slog.Default())
@@ -71,7 +75,7 @@ func newAgentDistTestServer(t *testing.T, cfg Config) *Server {
 func newAgentDistTestServerWithLog(t *testing.T, cfg Config, log *slog.Logger) *Server {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, log: log, ctx: ctx, cancel: cancel}
+	s := &Server{cfg: cfg, log: log, ctx: ctx, cancel: cancel, serverSPKIPin: agentDistTestPin}
 	t.Cleanup(func() {
 		cancel()
 		s.wg.Wait()
@@ -92,30 +96,247 @@ func writeAgentDistCache(t *testing.T, root, version string, files map[string][]
 	}
 }
 
-func TestAgentDistEnabledRequiresStableVersion(t *testing.T) {
+func TestAgentDistAvailableRequiresStableVersionAndPin(t *testing.T) {
 	tests := []struct {
 		name    string
-		enabled bool
 		version string
+		pin     string
 		want    bool
 	}{
-		{"enabled stable", true, "v1.2.3", true},
-		{"disabled stable", false, "v1.2.3", false},
-		{"enabled development", true, "dev", false},
-		{"enabled prerelease", true, "v1.2.3-rc.1", false},
-		{"enabled without v", true, "1.2.3", false},
-		{"enabled leading zero", true, "v01.2.3", false},
-		{"enabled empty", true, "", false},
+		{"stable", "v1.2.3", agentDistTestPin, true},
+		{"development", "dev", agentDistTestPin, false},
+		{"prerelease", "v1.2.3-rc.1", agentDistTestPin, false},
+		{"without v", "1.2.3", agentDistTestPin, false},
+		{"leading zero", "v01.2.3", agentDistTestPin, false},
+		{"empty version", "", agentDistTestPin, false},
+		{"missing pin", "v1.2.3", "", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			withServerVersion(t, tt.version)
-			s := &Server{cfg: Config{AgentDistEnabled: tt.enabled, AgentDistCacheDir: filepath.Join(t.TempDir(), "cache")}}
-			if got := s.agentDistEnabled(); got != tt.want {
-				t.Fatalf("agentDistEnabled() = %v, want %v", got, tt.want)
+			// The config flag is deliberately absent: availability must not
+			// depend on the global default.
+			s := &Server{cfg: Config{AgentDistCacheDir: filepath.Join(t.TempDir(), "cache")}, serverSPKIPin: tt.pin}
+			if got := s.agentDistAvailable(); got != tt.want {
+				t.Fatalf("agentDistAvailable() = %v, want %v", got, tt.want)
 			}
 		})
 	}
+}
+
+func TestAgentDistDefaultSourceAndPerAgentChoice(t *testing.T) {
+	withServerVersion(t, "v1.2.3")
+	root := filepath.Join(t.TempDir(), "cache")
+	available := &Server{cfg: Config{AgentDistCacheDir: root}, serverSPKIPin: agentDistTestPin}
+	if got := available.agentDistDefaultSource(); got != domain.DistSourceGitHub {
+		t.Fatalf("default source without config = %q, want github", got)
+	}
+	available.cfg.AgentDistEnabled = true
+	if got := available.agentDistDefaultSource(); got != domain.DistSourceServer {
+		t.Fatalf("configured default source = %q, want server", got)
+	}
+	if got := available.effectiveAgentDistSource(&domain.Agent{DistSource: domain.DistSourceGitHub}); got != domain.DistSourceGitHub {
+		t.Fatalf("explicit github source = %q", got)
+	}
+	if got := available.effectiveAgentDistSource(nil); got != domain.DistSourceServer {
+		t.Fatalf("nil legacy agent source = %q, want the default", got)
+	}
+	if got := available.effectiveAgentDistSource(&domain.Agent{}); got != domain.DistSourceServer {
+		t.Fatalf("empty legacy agent source = %q, want the default", got)
+	}
+
+	withServerVersion(t, "dev")
+	available.cfg.AgentDistEnabled = true
+	if got := available.agentDistDefaultSource(); got != domain.DistSourceGitHub {
+		t.Fatalf("unavailable default source = %q, want github", got)
+	}
+	if got := available.effectiveAgentDistSource(&domain.Agent{DistSource: domain.DistSourceServer}); got != domain.DistSourceServer {
+		t.Fatalf("explicit server source = %q", got)
+	}
+	if got := agentDistSourceLabel(domain.DistSourceServer); got != "本 Server 分发" {
+		t.Fatalf("server label = %q", got)
+	}
+	if got := agentDistSourceLabel(domain.DistSourceGitHub); got != "GitHub" {
+		t.Fatalf("github label = %q", got)
+	}
+}
+
+func TestAgentDistHintExplainsUnavailability(t *testing.T) {
+	withServerVersion(t, "dev")
+	s := &Server{cfg: Config{AgentDistCacheDir: filepath.Join(t.TempDir(), "cache")}, serverSPKIPin: agentDistTestPin}
+	if got := s.agentDistHint(); !strings.Contains(got, "vX.Y.Z") {
+		t.Fatalf("development hint = %q", got)
+	}
+	withServerVersion(t, "v1.2.3")
+	unsafeRoot := filepath.Join(t.TempDir(), "cache")
+	if err := os.Mkdir(unsafeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	unsafe := &Server{cfg: Config{AgentDistCacheDir: unsafeRoot}, serverSPKIPin: agentDistTestPin}
+	if err := os.Chmod(unsafe.cfg.AgentDistCacheDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if got := unsafe.agentDistHint(); !strings.Contains(got, "缓存目录不安全") {
+		t.Fatalf("unsafe root hint = %q", got)
+	}
+	noPin := &Server{cfg: Config{AgentDistCacheDir: filepath.Join(t.TempDir(), "cache")}}
+	if got := noPin.agentDistHint(); !strings.Contains(got, "安装命令") {
+		t.Fatalf("missing pin hint = %q", got)
+	}
+	noPin.serverSPKIPin = agentDistTestPin
+	if got := noPin.agentDistHint(); got != "" {
+		t.Fatalf("available hint = %q, want empty", got)
+	}
+}
+
+func TestAgentDistWantedFollowsConfigOrAnyServerAgent(t *testing.T) {
+	withServerVersion(t, "v1.2.3")
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newAgentDistTestServer(t, Config{AgentDistCacheDir: filepath.Join(t.TempDir(), "cache")})
+	s.st = st
+	if s.agentDistWanted() {
+		t.Fatal("wanted without config or Agents")
+	}
+	if err := st.WithState(true, func(state *domain.State) error {
+		state.Agents["a1"] = &domain.Agent{ID: "a1", DistSource: domain.DistSourceGitHub}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if s.agentDistWanted() {
+		t.Fatal("wanted for a GitHub-only Agent")
+	}
+	if err := st.WithState(true, func(state *domain.State) error {
+		state.Agents["a1"].DistSource = domain.DistSourceServer
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !s.agentDistWanted() {
+		t.Fatal("not wanted although an Agent uses server distribution")
+	}
+	if err := st.WithState(true, func(state *domain.State) error {
+		state.Agents["a1"].DistSource = ""
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.AgentDistEnabled = true
+	if !s.agentDistWanted() {
+		t.Fatal("not wanted although the configured default is server")
+	}
+}
+
+func TestAgentDistWantedFollowsConsumableServerToken(t *testing.T) {
+	withServerVersion(t, "v1.2.3")
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newAgentDistTestServer(t, Config{AgentDistCacheDir: filepath.Join(t.TempDir(), "cache")})
+	s.st = st
+	setToken := func(token *domain.TokenRecord) {
+		t.Helper()
+		if err := st.WithState(true, func(state *domain.State) error {
+			state.Tokens[token.Token] = token
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.agentDistWanted() {
+		t.Fatal("wanted without any use")
+	}
+	setToken(&domain.TokenRecord{Token: "github", DistSource: domain.DistSourceGitHub})
+	if s.agentDistWanted() {
+		t.Fatal("wanted for a GitHub token")
+	}
+	setToken(&domain.TokenRecord{Token: "used", DistSource: domain.DistSourceServer, UsedAt: time.Now()})
+	if s.agentDistWanted() {
+		t.Fatal("wanted for a used token")
+	}
+	setToken(&domain.TokenRecord{Token: "expired", DistSource: domain.DistSourceServer, ExpiresAt: time.Now().Add(-time.Minute)})
+	if s.agentDistWanted() {
+		t.Fatal("wanted for an expired token")
+	}
+	setToken(&domain.TokenRecord{Token: "valid", DistSource: domain.DistSourceServer, ExpiresAt: time.Now().Add(time.Minute)})
+	if !s.agentDistWanted() {
+		t.Fatal("not wanted although a consumable server token exists")
+	}
+	setToken(&domain.TokenRecord{Token: "valid", DistSource: domain.DistSourceServer, ExpiresAt: time.Now().Add(time.Minute), UsedAt: time.Now()})
+	if s.agentDistWanted() {
+		t.Fatal("wanted after the last server token was consumed")
+	}
+}
+
+func TestAgentDistRouteInactiveWithoutUse(t *testing.T) {
+	withServerVersion(t, "v1.2.3")
+	files := agentDistTestFiles()
+	request := func(s *Server, version string) int {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/agent-dist/"+version+"/"+updater.AgentInstallerName, nil)
+		rw := httptest.NewRecorder()
+		s.ControlHandler().ServeHTTP(rw, r)
+		return rw.Code
+	}
+	noFetch := func(t *testing.T) *int32 {
+		t.Helper()
+		return installAgentDistFetch(t, func(context.Context, string) (map[string][]byte, error) {
+			t.Fatal("inactive route must not fetch")
+			return nil, nil
+		})
+	}
+
+	t.Run("incomplete cache", func(t *testing.T) {
+		calls := noFetch(t)
+		s := newAgentDistTestServer(t, Config{AgentDistCacheDir: filepath.Join(t.TempDir(), "cache")})
+		if got := request(s, "v1.2.3"); got != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", got)
+		}
+		if *calls != 0 {
+			t.Fatalf("fetches = %d, want 0", *calls)
+		}
+	})
+	t.Run("complete cache", func(t *testing.T) {
+		calls := noFetch(t)
+		root := filepath.Join(t.TempDir(), "cache")
+		writeAgentDistCache(t, root, "v1.2.3", files)
+		s := newAgentDistTestServer(t, Config{AgentDistCacheDir: root})
+		if got := request(s, "v1.2.3"); got != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", got)
+		}
+		if *calls != 0 {
+			t.Fatalf("fetches = %d, want 0", *calls)
+		}
+	})
+	t.Run("active with server token", func(t *testing.T) {
+		calls := noFetch(t)
+		root := filepath.Join(t.TempDir(), "cache")
+		writeAgentDistCache(t, root, "v1.2.3", files)
+		st, err := store.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := st.WithState(true, func(state *domain.State) error {
+			state.Tokens["valid"] = &domain.TokenRecord{
+				Token: "valid", DistSource: domain.DistSourceServer, ExpiresAt: time.Now().Add(time.Minute),
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		s := newAgentDistTestServer(t, Config{AgentDistCacheDir: root})
+		s.st = st
+		if got := request(s, "v1.2.3"); got != http.StatusOK {
+			t.Fatalf("status = %d, want 200", got)
+		}
+		if *calls != 0 {
+			t.Fatalf("fetches = %d, want 0", *calls)
+		}
+	})
 }
 
 func TestAgentDistOwnedByEUID(t *testing.T) {
@@ -340,20 +561,20 @@ func TestAgentDistRouteRejectsDisallowedRequests(t *testing.T) {
 	files := agentDistTestFiles()
 	tests := []struct {
 		name    string
-		enabled bool
+		pin     string
 		version string
 		path    string
 	}{
-		{"disabled", false, "v1.2.3", "/agent-dist/v1.2.3/install-agent.sh"},
-		{"development version", true, "dev", "/agent-dist/v1.2.3/install-agent.sh"},
-		{"prerelease version", true, "v1.2.3", "/agent-dist/v1.2.3-rc.1/install-agent.sh"},
-		{"version without v", true, "v1.2.3", "/agent-dist/1.2.3/install-agent.sh"},
-		{"version leading zero", true, "v1.2.3", "/agent-dist/v01.2.3/install-agent.sh"},
-		{"server archive", true, "v1.2.3", "/agent-dist/v1.2.3/oh-my-acme-server_linux_amd64.tar.gz"},
-		{"installer variant", true, "v1.2.3", "/agent-dist/v1.2.3/install-server.sh"},
-		{"arbitrary file", true, "v1.2.3", "/agent-dist/v1.2.3/config.json"},
-		{"checksum suffix", true, "v1.2.3", "/agent-dist/v1.2.3/checksums.txt.bak"},
-		{"traversal segment", true, "v1.2.3", "/agent-dist/%2e%2e/checksums.txt"},
+		{"missing pin", "", "v1.2.3", "/agent-dist/v1.2.3/install-agent.sh"},
+		{"development version", agentDistTestPin, "dev", "/agent-dist/v1.2.3/install-agent.sh"},
+		{"prerelease version", agentDistTestPin, "v1.2.3", "/agent-dist/v1.2.3-rc.1/install-agent.sh"},
+		{"version without v", agentDistTestPin, "v1.2.3", "/agent-dist/1.2.3/install-agent.sh"},
+		{"version leading zero", agentDistTestPin, "v1.2.3", "/agent-dist/v01.2.3/install-agent.sh"},
+		{"server archive", agentDistTestPin, "v1.2.3", "/agent-dist/v1.2.3/oh-my-acme-server_linux_amd64.tar.gz"},
+		{"installer variant", agentDistTestPin, "v1.2.3", "/agent-dist/v1.2.3/install-server.sh"},
+		{"arbitrary file", agentDistTestPin, "v1.2.3", "/agent-dist/v1.2.3/config.json"},
+		{"checksum suffix", agentDistTestPin, "v1.2.3", "/agent-dist/v1.2.3/checksums.txt.bak"},
+		{"traversal segment", agentDistTestPin, "v1.2.3", "/agent-dist/%2e%2e/checksums.txt"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -364,7 +585,8 @@ func TestAgentDistRouteRejectsDisallowedRequests(t *testing.T) {
 				t.Fatal("fetch must not be called for a rejected request")
 				return nil, nil
 			})
-			s := newAgentDistTestServer(t, Config{AgentDistEnabled: tt.enabled, AgentDistCacheDir: root})
+			s := newAgentDistTestServer(t, Config{AgentDistEnabled: true, AgentDistCacheDir: root})
+			s.serverSPKIPin = tt.pin
 			request := httptest.NewRequest(http.MethodGet, tt.path, nil)
 			recorder := httptest.NewRecorder()
 			s.ControlHandler().ServeHTTP(recorder, request)
@@ -470,12 +692,16 @@ func TestAgentInstallCommandUsesServerDistribution(t *testing.T) {
 	withServerVersion(t, "v1.2.3")
 	srv := newInstallCommandTestServer(t, "203.0.113.1")
 	srv.cfg.AgentDistEnabled = true
-	srv.serverSPKIPin = "sha256//" + strings.Repeat("A", 44)
+	srv.serverSPKIPin = agentDistTestPin
 
+	// The legacy wrappers follow the configured default (server here).
 	withSudo := srv.AgentInstallCommandWithSudo("agent1", "tok", true)
 	withoutSudo := srv.AgentInstallCommandWithSudo("agent1", "tok", false)
 	if got := strings.TrimPrefix(withSudo, "sudo "); got != withoutSudo {
 		t.Fatalf("commands differ by more than the sudo prefix")
+	}
+	if got := srv.AgentInstallCommandWithSource("agent1", "tok", domain.DistSourceServer, true); got != withSudo {
+		t.Fatal("explicit server source differs from the configured default")
 	}
 	base := "https://203.0.113.1:9444/agent-dist/v1.2.3"
 	for _, want := range []string{
@@ -496,24 +722,29 @@ func TestAgentInstallCommandUsesServerDistribution(t *testing.T) {
 	}
 }
 
-func TestAgentInstallCommandFallsBackToGitHubWithoutPinOrEnablement(t *testing.T) {
+func TestAgentInstallCommandSourceFallsBackToGitHub(t *testing.T) {
 	tests := []struct {
 		name    string
+		version string
 		enabled bool
 		pin     string
+		source  string
+		wantURL string
 	}{
-		{"distribution disabled", false, "sha256//" + strings.Repeat("A", 44)},
-		{"empty pin", true, ""},
+		{"default github", "v1.2.3", false, agentDistTestPin, "", "https://github.com/Flyinsky2004/oh-my-acme/releases/download/v1.2.3/install-agent.sh"},
+		{"default server without pin", "v1.2.3", true, "", "", "https://github.com/Flyinsky2004/oh-my-acme/releases/download/v1.2.3/install-agent.sh"},
+		{"explicit github overrides server default", "v1.2.3", true, agentDistTestPin, domain.DistSourceGitHub, "https://github.com/Flyinsky2004/oh-my-acme/releases/download/v1.2.3/install-agent.sh"},
+		{"dev build with server source", "dev", true, agentDistTestPin, domain.DistSourceServer, "https://raw.githubusercontent.com/Flyinsky2004/oh-my-acme/main/agent/install.sh"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			withServerVersion(t, "v1.2.3")
+			withServerVersion(t, tt.version)
 			srv := newInstallCommandTestServer(t, "203.0.113.1")
 			srv.cfg.AgentDistEnabled = tt.enabled
 			srv.serverSPKIPin = tt.pin
-			command := srv.AgentInstallCommand("agent1", "tok")
-			if !strings.Contains(command, "https://github.com/Flyinsky2004/oh-my-acme/releases/download/v1.2.3/install-agent.sh") {
-				t.Fatalf("installer URL is not the GitHub release: %s", command)
+			command := srv.AgentInstallCommandWithSource("agent1", "tok", tt.source, true)
+			if !strings.Contains(command, tt.wantURL) {
+				t.Fatalf("installer URL is not %q: %s", tt.wantURL, command)
 			}
 			if strings.Contains(command, "-dist-base") || strings.Contains(command, "-dist-pin") {
 				t.Fatalf("GitHub fallback carries distribution flags: %s", command)
@@ -650,6 +881,7 @@ func TestUpdateAgentRequiresDistributionBeforeSignaling(t *testing.T) {
 	addAgentUpdatesAgent(t, st, agentUpdatesRegisteredAgent(t, fake, "1.0.0"))
 	srv := newAgentUpdatesTestServer(t, st, pool)
 	srv.cfg = Config{AgentDistEnabled: true, DataDir: filepath.Join(t.TempDir(), "data")}
+	srv.serverSPKIPin = agentDistTestPin
 	files := agentDistTestFiles()
 	installAgentDistFetch(t, func(context.Context, string) (map[string][]byte, error) { return files, nil })
 
@@ -678,6 +910,7 @@ func TestUpdateAgentDistributionDigestMissingPlatformSkipsSignal(t *testing.T) {
 	addAgentUpdatesAgent(t, st, agentUpdatesRegisteredAgent(t, fake, "1.0.0"))
 	srv := newAgentUpdatesTestServer(t, st, pool)
 	srv.cfg = Config{AgentDistEnabled: true, DataDir: filepath.Join(t.TempDir(), "data")}
+	srv.serverSPKIPin = agentDistTestPin
 	files := agentDistTestFiles()
 	installer := files[updater.AgentInstallerName]
 	arm64 := files[updater.AgentLinuxARM64Name]
@@ -704,12 +937,73 @@ func TestUpdateAgentDistributionFailureSkipsSignal(t *testing.T) {
 	addAgentUpdatesAgent(t, st, agentUpdatesRegisteredAgent(t, fake, "1.0.0"))
 	srv := newAgentUpdatesTestServer(t, st, pool)
 	srv.cfg = Config{AgentDistEnabled: true, DataDir: filepath.Join(t.TempDir(), "data")}
+	srv.serverSPKIPin = agentDistTestPin
 	installAgentDistFetch(t, func(context.Context, string) (map[string][]byte, error) {
 		return nil, errors.New("github unavailable")
 	})
 
 	err := srv.updateAgent(context.Background(), "agent", "v2.0.0")
 	if err == nil || !strings.Contains(err.Error(), "prepare agent distribution for v2.0.0") {
+		t.Fatalf("updateAgent() error = %v", err)
+	}
+	if updates := fake.updateVersions(); len(updates) != 0 {
+		t.Fatalf("updates = %v, want none", updates)
+	}
+}
+
+func TestUpdateAgentGitHubSourceSkipsCacheAndDigest(t *testing.T) {
+	withServerVersion(t, "v1.2.3")
+	st := newAgentUpdatesStore(t)
+	pool := x509.NewCertPool()
+	fake := newAgentUpdatesFake(t, pool, "agent", "1.0.0", "linux", "amd64")
+	fake.mu.Lock()
+	fake.rejectUpdate = true
+	fake.mu.Unlock()
+	agent := agentUpdatesRegisteredAgent(t, fake, "1.0.0")
+	agent.DistSource = domain.DistSourceGitHub
+	addAgentUpdatesAgent(t, st, agent)
+	srv := newAgentUpdatesTestServer(t, st, pool)
+	// The configured default is server, but this Agent explicitly chose GitHub.
+	srv.cfg = Config{AgentDistEnabled: true, DataDir: filepath.Join(t.TempDir(), "data")}
+	srv.serverSPKIPin = agentDistTestPin
+	installAgentDistFetch(t, func(context.Context, string) (map[string][]byte, error) {
+		t.Fatal("GitHub-source update must not prefetch the distribution cache")
+		return nil, nil
+	})
+
+	err := srv.updateAgent(context.Background(), "agent", "v2.0.0")
+	if err == nil || !strings.Contains(err.Error(), "agent rejected update") {
+		t.Fatalf("updateAgent() error = %v, want the update request to be sent", err)
+	}
+	if updates := fake.updateVersions(); len(updates) != 1 || updates[0] != "v2.0.0" {
+		t.Fatalf("updates = %v, want one v2.0.0", updates)
+	}
+	if digests := fake.updateArchiveDigests(); len(digests) != 1 || digests[0] != "" {
+		t.Fatalf("archive digests = %v, want one empty value", digests)
+	}
+	if srv.agentDistComplete("v2.0.0") {
+		t.Fatal("GitHub-source update materialized the distribution cache")
+	}
+}
+
+func TestUpdateAgentServerSourceRequiresAvailableDistribution(t *testing.T) {
+	withServerVersion(t, "dev")
+	st := newAgentUpdatesStore(t)
+	pool := x509.NewCertPool()
+	fake := newAgentUpdatesFake(t, pool, "agent", "1.0.0", "linux", "amd64")
+	agent := agentUpdatesRegisteredAgent(t, fake, "1.0.0")
+	agent.DistSource = domain.DistSourceServer
+	addAgentUpdatesAgent(t, st, agent)
+	srv := newAgentUpdatesTestServer(t, st, pool)
+	srv.cfg = Config{AgentDistCacheDir: filepath.Join(t.TempDir(), "agent-dist")}
+	srv.serverSPKIPin = agentDistTestPin
+	installAgentDistFetch(t, func(context.Context, string) (map[string][]byte, error) {
+		t.Fatal("unavailable distribution must not fetch")
+		return nil, nil
+	})
+
+	err := srv.updateAgent(context.Background(), "agent", "v2.0.0")
+	if err == nil || !strings.Contains(err.Error(), "server distribution is not available") {
 		t.Fatalf("updateAgent() error = %v", err)
 	}
 	if updates := fake.updateVersions(); len(updates) != 0 {
@@ -876,7 +1170,7 @@ func TestAgentDistEnsureFetchSurvivesCallerCancellation(t *testing.T) {
 	}
 }
 
-func TestAgentDistEnabledFailsClosedOnUnsafeRoot(t *testing.T) {
+func TestAgentDistAvailableFailsClosedOnUnsafeRoot(t *testing.T) {
 	withServerVersion(t, "v1.2.3")
 	tests := []struct {
 		name    string
@@ -932,9 +1226,9 @@ func TestAgentDistEnabledFailsClosedOnUnsafeRoot(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "agent-dist")
 			tt.prepare(t, path)
-			s := &Server{cfg: Config{AgentDistEnabled: true, AgentDistCacheDir: path}}
-			if got := s.agentDistEnabled(); got != tt.want {
-				t.Fatalf("agentDistEnabled() = %v, want %v", got, tt.want)
+			s := &Server{cfg: Config{AgentDistCacheDir: path}, serverSPKIPin: agentDistTestPin}
+			if got := s.agentDistAvailable(); got != tt.want {
+				t.Fatalf("agentDistAvailable() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -1062,7 +1356,7 @@ func TestNewWarnsOnUnsafeDistributionCache(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Shutdown(context.Background()) })
-	if s.agentDistEnabled() {
+	if s.agentDistAvailable() {
 		t.Fatal("unsafe cache root did not disable distribution")
 	}
 	if !strings.Contains(logs.String(), "agent distribution disabled") {

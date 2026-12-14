@@ -108,6 +108,7 @@ func (w *Web) Handler() http.Handler {
 	mux.Handle("POST /agents/token", w.auth(w.handleAgentToken))
 	mux.Handle("POST /agents/update-all", w.auth(w.handleAgentUpdateAll))
 	mux.Handle("POST /agents/{id}/update", w.auth(w.handleAgentUpdate))
+	mux.Handle("POST /agents/{id}/source", w.auth(w.handleAgentSource))
 	mux.Handle("POST /agents/{id}/delete", w.auth(w.handleAgentDelete))
 
 	mux.Handle("GET /settings/2fa", w.auth(w.handleTwoFactorPage))
@@ -860,6 +861,7 @@ const agentsPageTimeout = 12 * time.Second
 type agentRow struct {
 	ID, Name, Addr, Status, StatusLabel, Version, Platform, CertExpiresAt string
 	UpdateStatus, UpdateTarget, UpdateError, VersionHint                  string
+	DistSource                                                            string
 	Versions                                                              []string
 	DefaultVersion                                                        string
 }
@@ -889,18 +891,41 @@ func (w *Web) handleAgentToken(rw http.ResponseWriter, r *http.Request) {
 	}
 	name := r.PostForm.Get("name")
 	selected := r.PostForm["certificates"]
-	token, _, err := w.srv.CreateAgentTokenWithCertificates(name, selected)
+	source := strings.TrimSpace(r.PostForm.Get("source"))
+	token, _, err := w.srv.CreateAgentTokenWithCertificatesAndSource(name, selected, source)
+	// Keep the submitted choice visible when validation fails; otherwise fall
+	// back to the configured default for the rendered create form.
+	effectiveSource := source
+	if effectiveSource != domain.DistSourceGitHub && effectiveSource != domain.DistSourceServer {
+		effectiveSource = w.srv.agentDistDefaultSource()
+	}
 	data := w.agentsPageData(nil, false)
 	data["Name"] = name
 	data["SelectedCertificates"] = certificateSelection(selected)
+	data["DistSource"] = effectiveSource
 	if err != nil {
 		data["TokenError"] = err.Error()
 		w.page(rw, r, "Agent", "/agents", "agents", data)
 		return
 	}
-	data["InstallCommand"] = w.srv.AgentInstallCommandWithSudo(name, token, true)
-	data["InstallCommandNoSudo"] = w.srv.AgentInstallCommandWithSudo(name, token, false)
+	data["InstallCommand"] = w.srv.AgentInstallCommandWithSource(name, token, source, true)
+	data["InstallCommandNoSudo"] = w.srv.AgentInstallCommandWithSource(name, token, source, false)
+	data["InstallSource"] = agentDistSourceLabel(effectiveSource)
 	w.page(rw, r, "Agent", "/agents", "agents", data)
+}
+
+func (w *Web) handleAgentSource(rw http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		writeJSONErr(rw, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := w.srv.SetAgentDistSource(r.PathValue("id"), r.PostForm.Get("source")); err != nil {
+		data := w.agentsPageData(nil, false)
+		data["NoticeError"] = "切换更新来源失败：" + err.Error()
+		w.page(rw, r, "Agent", "/agents", "agents", data)
+		return
+	}
+	w.redirect(rw, r, "/agents")
 }
 
 func (w *Web) handleAgentUpdateAll(rw http.ResponseWriter, r *http.Request) {
@@ -957,6 +982,9 @@ func (w *Web) agentsPageData(versions map[string]AgentVersionOptions, loaded boo
 		"CanUpdateAll":         false,
 		"UpdateCandidateCount": 0,
 		"UpdateCandidateNames": "",
+		"DistSource":           w.srv.agentDistDefaultSource(),
+		"ServerDistAvailable":  w.srv.agentDistAvailable(),
+		"ServerDistHint":       w.srv.agentDistHint(),
 	}
 	if !loaded {
 		return data
@@ -1007,7 +1035,7 @@ func (w *Web) agentRows(versions map[string]AgentVersionOptions, loaded bool) []
 			Status: string(a.Status), StatusLabel: statusLabel, Version: a.Version,
 			Platform: platform, CertExpiresAt: expiresAt,
 			UpdateStatus: string(a.UpdateStatus), UpdateTarget: a.UpdateTargetVersion,
-			UpdateError: a.UpdateError,
+			UpdateError: a.UpdateError, DistSource: w.srv.effectiveAgentDistSource(a),
 		}
 		if loaded {
 			// An Agent registered while the shared check was running has no

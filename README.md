@@ -31,47 +31,52 @@ go run ./cmd/server -config ./server/config.example.json
 
 ## Web 更新
 
-支持更新功能的版本可以在 Web UI 中手动检测正式 Release：Server 在“设置”中选择更高版本自更新；Agent 在 Agent 列表中一键更新，Server 只发送目标版本号和（启用服务端分发时的）归档摘要，Agent 自行从固定 GitHub 仓库或 Server 分发地址下载并校验 SHA-256，不接受远程命令、URL 或路径。
+支持更新功能的版本可以在 Web UI 中手动检测正式 Release：Server 在“设置”中选择更高版本自更新；Agent 在 Agent 列表中一键更新，Server 只发送目标版本号和（该 Agent 选择本 Server 分发时的）归档摘要，Agent 自行从固定 GitHub 仓库或 Server 分发地址下载并校验 SHA-256，不接受远程命令、URL 或路径。
 
 `v0.1.0` 本身没有更新接口，因此从 `v0.1.0` 迁移到第一个支持 Web 更新的版本时，Server 和现有 Agent 都需要最后手动运行一次新版安装脚本。现有 Agent 已有 `config.json` 时只需传 `-version`，不需要重新注册；之后的版本才能通过 Web UI 升级。
 
 ## 服务端分发 Agent 安装包（可选，大陆网络）
 
-默认关闭。目标机器无法稳定访问 GitHub 时，可让 Server 先从官方 GitHub Release 下载 Agent 安装包并缓存，再通过控制端口（默认 9444）分发给目标。该功能只影响 Agent 的首次安装与 Web 一键更新，不改变 Server 自更新；关闭时所有路径与旧版本一致。
+目标机器无法稳定访问 GitHub 时，可让 Server 先从官方 GitHub Release 下载 Agent 安装包并缓存，再通过控制端口（默认 9444）分发给目标。来源按 Agent 单独选择：生成安装命令时选择，已注册 Agent 可在列表中切换。该功能只影响 Agent 的首次安装与 Web 一键更新，不改变 Server 自更新。没有配置默认值、也没有选择该来源的 Agent 或有效 Token 时，分发路由返回 404，其余路径与旧版本一致；一旦使用服务端分发，路由才会开放。
 
-### 启用
+### 选择来源
 
-在现有 `/opt/oh-my-acme-server/config.json` 中增加以下字段（保留其他字段）：
+- 在 Agent 页面生成安装命令时，“安装与更新来源”可选 `GitHub` 或 `本 Server 分发`。该选择记录在一次性 Token 中，注册后成为新 Agent 的安装与更新来源；注册时若服务端分发已不可用，新 Agent 的来源会回退为空并跟随配置默认值。
+- 已注册 Agent 在 Agent 列表的“更新来源”列切换。修改只影响之后的 Web 更新；正在进行的更新已经收到本次决定，不会改变。
+- 只有稳定 `vX.Y.Z` 版本、缓存目录安全且能生成控制端 TLS 公钥固定值时才可选择“本 Server 分发”；否则页面会显示不可用的原因。
+- 分发路由只在有使用需求时开放：配置默认值为服务端分发，或存在选择该来源的 Agent/有效 Token 时，`/agent-dist/...` 才响应；否则返回 404。注册后一次性 Token 失效，由新 Agent 接替维持开启。
 
-```json
-{
-  "agent_dist_enabled": true,
-  "agent_dist_cache_dir": ""
-}
-```
+### 默认值
 
-- `agent_dist_enabled`：设为 `true` 启用，默认 `false`。
+`config.json` 中的 `agent_dist_enabled` 只是没有显式选择的 Agent/Token 的默认来源，不是功能开关：
+
+- `true`：默认来源为本 Server 分发；仅当服务端分发可用时生效，不可用时默认解析为 GitHub。
+- 缺省或 `false`：默认使用 GitHub。
 - `agent_dist_cache_dir`：可选缓存目录；留空使用 `<data_dir>/agent-dist`。
-- 修改后执行 `sudo systemctl restart oh-my-acme-server` 生效。只接受 `vX.Y.Z` 正式版本；开发版或预发布版即使设为 `true` 也不会启用。
+- 修改后执行 `sudo systemctl restart oh-my-acme-server` 生效。开发版或预发布版不提供服务端分发。
 
 ### 工作方式
 
-1. Server 启动后在后台从官方 GitHub Release 下载当前 Server 版本的 `install-agent.sh`、`checksums.txt` 和两个 Linux 架构的 Agent 压缩包，校验 SHA-256 后缓存到 `<cache_dir>/<版本>/`。安装或更新时若缓存尚未就绪，会先完成对应版本再继续。
-2. 新生成的 Agent 安装命令改为从 `https://<控制端地址>:<控制端口>/agent-dist/<版本>/...` 下载，并带上 `-dist-base` 与 `-dist-pin`。
-3. Agent Web 一键更新时，Server 先确保目标版本已缓存，再由 Agent 从同一地址下载并按 Server 给出的摘要校验 SHA-256。Agent 只用配置中的 `server_url` 拼接该地址，不接受远程命令、URL 或路径。
-4. 公开分发路由只为当前 Server 版本按需拉取；更新目标版本由 Web 更新流程提前缓存。其他版本只有在缓存已完整时才提供，否则返回 404，不会因未认证请求去下载任意版本。
+1. 缓存按需获取：生成使用本 Server 分发的安装命令、Web 更新以 Server 为来源、或公开路由按需请求当前版本时，Server 会从官方 GitHub Release 下载当前版本的 `install-agent.sh`、`checksums.txt` 和两个 Linux 架构的 Agent 压缩包，校验 SHA-256 后缓存到 `<cache_dir>/<版本>/`。只有配置默认值、某台 Agent 或有效 Token 使用服务端分发时，启动后才会预取当前版本。
+2. 使用本 Server 分发的安装命令改为从 `https://<控制端地址>:<控制端口>/agent-dist/<版本>/...` 下载，并带上 `-dist-base` 与 `-dist-pin`。
+3. 选择本 Server 分发的 Agent 在 Web 一键更新时，Server 先确保目标版本已缓存，再由 Agent 从同一地址下载并按 Server 给出的摘要校验 SHA-256；Agent 只用配置中的 `server_url` 拼接该地址，不接受远程命令、URL 或路径。选择 GitHub 的 Agent 不会预取缓存，也不会收到摘要，仍从 GitHub 下载。
+4. 公开分发路由仅在存在使用需求时开放，且只为当前 Server 版本按需拉取；更新目标版本由 Web 更新流程提前缓存。其他版本只有在缓存已完整时才提供，否则返回 404，不会因未认证请求去下载任意版本。
 
-因此 Server 必须能访问 GitHub；目标只需要能访问控制端口。Server 需要代理时，可在 `/opt/oh-my-acme-server/server.env` 中设置 `HTTPS_PROXY` / `HTTP_PROXY`（Go 默认读取这些环境变量，安装脚本生成的 systemd 服务会加载该文件）。
+因此使用服务端分发的 Server 必须能访问 GitHub；目标只需要能访问控制端口。Server 需要代理时，可在 `/opt/oh-my-acme-server/server.env` 中设置 `HTTPS_PROXY` / `HTTP_PROXY`（Go 默认读取这些环境变量，安装脚本生成的 systemd 服务会加载该文件）。
 
 ### 注意事项
 
-- 已注册的 Agent 需要先升级到包含该功能的二进制（可用新生成的安装命令重新安装一次，`config.json`、身份和证书都会保留），后续 Web 更新才会走 Server 分发；旧 Agent 二进制仍从 GitHub 更新。
+- 已注册的 Agent 需要先升级到包含该功能的二进制（可用新生成的安装命令重新安装一次，`config.json`、身份和证书都会保留），后续 Web 更新才会走 Server 分发；旧 Agent 二进制仍从 GitHub 更新。旧版本升级后的 Agent 没有显式来源，按配置默认值处理，可在 Agent 列表切换。
 - 引导脚本用 `curl --pinnedpubkey` 固定控制端 TLS 公钥。Agent Web 更新时，Server 在只有自己能建立的 mTLS 请求中（独占 ClientAuth 身份）附带目标归档的 SHA-256，Agent 下载后按该摘要做端到端校验；内部 CA 只作为传输信任，普通 Agent 的 ServerAuth 证书无法伪造该摘要。旧 Agent 忽略该请求头，继续从 GitHub 更新。摘要与安装包仍来自同一 Release，**没有独立数字签名**，与现有 GitHub 流程的限制相同。
 - 分发路由不需要认证，但只提供上述四个固定的公开 Release 文件，且 `{version}` 只接受 `vX.Y.Z` 正式版本；没有目录列表，也不接受任意路径或文件名。
-- 缓存目录、版本子目录和缓存文件必须是真实路径（不能是符号链接）、由运行 Server 的用户拥有，且不能由组或其他用户写入。配置不安全时该功能会自动禁用，并在启动日志记录一次警告；不安全的内容不会被提供。
+- 缓存目录、版本子目录和缓存文件必须是真实路径（不能是符号链接）、由运行 Server 的用户拥有，且不能由组或其他用户写入。配置不安全时服务端分发不可用，并在启动日志记录一次警告（仅当默认值、某台 Agent 或有效 Token 使用服务端分发）；不安全的内容不会被提供。
 - 缓存目录只是可再生成的公开数据。删除前先停止 Server；删除后，当前版本的安装和新的更新会重新从 GitHub 拉取。
 - Server 自更新后不会自动删除旧版本缓存，已生成的旧版本安装命令在对应版本缓存仍完整时继续可用；若删除了旧版本缓存，请用新 Server 重新生成安装命令。
-- 只有带着归档摘要的更新在向分发路由请求时收到 404（例如该版本缓存缺失），Agent 才回退到 GitHub。功能关闭或 Server 较旧时，Agent 一开始就直接走 GitHub。无法连接控制端口、TLS/证书错误和 Server 5xx 会让本次更新失败，不会静默改走 GitHub；需要在这种情况下继续使用 GitHub，请关闭 `agent_dist_enabled`。摘要或完整性校验失败同样不会回退。
+- Web 更新时各来源的行为：
+  - 显式选择“本 Server 分发”的 Agent：Server 无法分发时更新直接报错，不会静默改走 GitHub；请在 Agent 列表切换为 GitHub，或修复分发能力（正式版本、缓存目录权限、控制端配置）后重试。
+  - 来源为空（旧 Agent，或注册时因服务端分发不可用而回退）：跟随配置默认值；默认值在分发不可用时解析为 GitHub，因此更新走 GitHub 而不会报错。
+  - 显式选择 GitHub：始终从 GitHub 更新。
+  只有带着归档摘要的更新在向分发路由请求时收到 404（例如该版本缓存缺失），Agent 才回退到 GitHub。无法连接控制端口、TLS/证书错误和 Server 5xx 会让本次更新失败，不会静默改走 GitHub；摘要或完整性校验失败同样不会回退。
 
 ## 公网 IP 证书（HTTP-01 Webroot）
 
@@ -304,7 +309,7 @@ Agent 在写文件前验证实际 `fullchain.pem` 的全部证书、叶证书与
 
 ### 安装脚本与本地数据
 
-生成的 Agent 安装命令先通过 sudo 进入 root 上下文，再创建随机的私有临时目录，下载、核对 Release 中安装脚本的 SHA-256 并执行。临时文件不经过可由其他用户写入的固定路径，下载或校验失败会终止，退出及信号路径会清理。正式版固定脚本和二进制版本；开发版仍使用 main/latest，脚本通过 HTTPS 获取。启用服务端分发时，引导脚本改用 `curl --pinnedpubkey` 固定控制端 TLS 公钥并从控制端口下载；Agent 更新以 Server 在独占 ClientAuth 身份的 mTLS 请求中给出的归档 SHA-256 做端到端校验，内部 CA 仅用于传输信任。摘要与安装包仍来自同一 Release，不包含独立数字签名。安装脚本设置 `umask 077`，配置内的名称、路径、URL、Token 使用 JSON 转义，不作为 Shell 代码执行。
+生成的 Agent 安装命令先通过 sudo 进入 root 上下文，再创建随机的私有临时目录，下载、核对 Release 中安装脚本的 SHA-256 并执行。临时文件不经过可由其他用户写入的固定路径，下载或校验失败会终止，退出及信号路径会清理。正式版固定脚本和二进制版本；开发版仍使用 main/latest，脚本通过 HTTPS 获取。安装命令选择本 Server 分发时，引导脚本改用 `curl --pinnedpubkey` 固定控制端 TLS 公钥并从控制端口下载；Agent 更新以 Server 在独占 ClientAuth 身份的 mTLS 请求中给出的归档 SHA-256 做端到端校验，内部 CA 仅用于传输信任。摘要与安装包仍来自同一 Release，不包含独立数字签名。安装脚本设置 `umask 077`，配置内的名称、路径、URL、Token 使用 JSON 转义，不作为 Shell 代码执行。
 
 Cloudflare / Telegram Token 仍按现有单用户、受保护主机的威胁模型明文保存在 `state.json`，网站私钥和账户密钥也以文件保存；状态、备份和私钥使用 `0600`，新建数据目录使用 `0700`。保护安装目录及历史备份，避免将配置、命令中的注册 Token 或私钥提交到仓库或集中日志。2FA 密钥加密不等于上述凭据已加密；也不能抵御能读取配置和进程的 root 或主机失陷。
 

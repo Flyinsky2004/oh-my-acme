@@ -172,12 +172,13 @@ func normalizeSnapshotDeploy(deploy *domain.AgentDeployState) bool {
 
 func normalizeSnapshotAgent(agent *domain.Agent) bool {
 	return validSnapshotText(agent.ID, agent.Name, agent.Address, string(agent.Status), agent.Version, agent.GOOS,
-		agent.GOARCH, string(agent.UpdateStatus), agent.UpdateTargetVersion, agent.UpdateError, agent.LastError) &&
+		agent.GOARCH, string(agent.UpdateStatus), agent.UpdateTargetVersion, agent.UpdateError, agent.LastError,
+		agent.DistSource) &&
 		normalizeSnapshotTimes(&agent.RegisteredAt, &agent.CertExpiresAt, &agent.LastSeenAt)
 }
 
 func normalizeSnapshotToken(token *domain.TokenRecord) bool {
-	if !validSnapshotText(token.Token, token.AgentID, token.AgentName) ||
+	if !validSnapshotText(token.Token, token.AgentID, token.AgentName, token.DistSource) ||
 		!normalizeSnapshotTimes(&token.ExpiresAt, &token.UsedAt) {
 		return false
 	}

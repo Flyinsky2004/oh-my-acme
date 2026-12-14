@@ -50,6 +50,33 @@ func TestStateTypedCloneMatchesJSONAndDetaches(t *testing.T) {
 	}
 }
 
+func TestStateSnapshotDistSourceRoundTrips(t *testing.T) {
+	st := makeStateFixture(stateFixtureSize{"dist", 1, 1, 1, 1, 1, 0, 0, 0})
+	st.Agents["agent-0"].DistSource = domain.DistSourceServer
+	st.Tokens["synthetic-registration-token-0"].DistSource = domain.DistSourceGitHub
+	want := jsonSnapshotForTest(t, &st)
+	if _, ok := cloneStateForRead(&st); !ok {
+		t.Fatal("typed clone declined a valid distribution source")
+	}
+
+	s := Store{state: st}
+	got := s.State()
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("typed clone differs from JSON clone")
+	}
+	if got.Agents["agent-0"].DistSource != domain.DistSourceServer {
+		t.Fatalf("agent DistSource = %q", got.Agents["agent-0"].DistSource)
+	}
+	if got.Tokens["synthetic-registration-token-0"].DistSource != domain.DistSourceGitHub {
+		t.Fatalf("token DistSource = %q", got.Tokens["synthetic-registration-token-0"].DistSource)
+	}
+	got.Agents["agent-0"].DistSource = "changed"
+	got.Tokens["synthetic-registration-token-0"].DistSource = "changed"
+	if !reflect.DeepEqual(s.State(), want) {
+		t.Fatal("mutating the snapshot changed the store")
+	}
+}
+
 func TestStateSnapshotLegacyShapes(t *testing.T) {
 	for _, tc := range []struct {
 		name string

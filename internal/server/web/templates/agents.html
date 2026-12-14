@@ -19,6 +19,14 @@
       <label class="field-label" for="agent-name">Agent 名称</label>
       <input id="agent-name" name="name" value="{{.Name}}" required>
     </div>
+    <div class="field">
+      <label class="field-label" for="agent-source">安装与更新来源</label>
+      <select id="agent-source" name="source">
+        <option value="github" {{if eq .DistSource "github"}}selected{{end}}>GitHub</option>
+        <option value="server" {{if eq .DistSource "server"}}selected{{end}} {{if and (ne .DistSource "server") (not .ServerDistAvailable)}}disabled{{end}}>本 Server 分发</option>
+      </select>
+      {{if .ServerDistHint}}<span class="hint">{{.ServerDistHint}}</span>{{else}}<span class="hint">GitHub 保持原有行为；本 Server 分发通过控制端口下载，适合无法访问 GitHub 的目标。</span>{{end}}
+    </div>
     <button type="submit">{{template "icon-terminal"}}生成安装命令</button>
     <fieldset class="field field-full">
       <legend class="field-label">注册后加入证书</legend>
@@ -46,6 +54,7 @@
       <div>
         <h2 id="install-command-title">安装命令</h2>
         <p class="muted">一次性 Token 有效 10 分钟；Agent 会主动上报自己的 IP 与端口。</p>
+        {{if .InstallSource}}<p class="hint">安装与更新来源：{{.InstallSource}}</p>{{end}}
       </div>
       <button type="button" class="button button-secondary copy-button" data-copy-target="install-command-code" aria-label="复制安装命令">{{template "icon-copy"}}<span>复制</span></button>
     </div>
@@ -83,6 +92,7 @@
             <th scope="col">状态</th>
             <th scope="col">版本/平台</th>
             <th scope="col">证书到期</th>
+            <th scope="col">更新来源</th>
             <th scope="col">更新</th>
             <th scope="col">操作</th>
           </tr>
@@ -100,6 +110,18 @@
               </div>
             </td>
             <td>{{.CertExpiresAt}}</td>
+            <td>
+              <form class="table-form" method="post" action="/agents/{{.ID}}/source">
+                <input type="hidden" name="csrf" value="{{$.CSRF}}">
+                <label class="sr-only" for="agent-source-{{.ID}}">更新来源</label>
+                <select id="agent-source-{{.ID}}" name="source">
+                  <option value="github" {{if eq .DistSource "github"}}selected{{end}}>GitHub</option>
+                  <option value="server" {{if eq .DistSource "server"}}selected{{end}} {{if and (ne .DistSource "server") (not $.ServerDistAvailable)}}disabled{{end}}>本 Server 分发</option>
+                </select>
+                <button type="submit" class="button-secondary">保存</button>
+              </form>
+              {{if and (eq .DistSource "server") (not $.ServerDistAvailable)}}<div class="hint">当前不可用，请切换为 GitHub</div>{{end}}
+            </td>
             <td>
               {{if eq .UpdateStatus "running"}}
                 <span class="badge running">正在更新到 {{.UpdateTarget}}</span>

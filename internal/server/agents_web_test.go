@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -374,6 +375,253 @@ func TestAgentInstallCommandsDifferOnlyBySudo(t *testing.T) {
 	}
 	if token == "" || !strings.Contains(sudoCmd, token) || !strings.Contains(plainCmd, token) {
 		t.Fatalf("token missing from commands: %q / %q", sudoCmd, plainCmd)
+	}
+}
+
+// newAgentSourceWeb builds a Web whose Server can distribute Agent releases
+// and whose background prefetch is served by a fake downloader.
+func newAgentSourceWeb(t *testing.T) (*Web, *store.Store) {
+	t.Helper()
+	withServerVersion(t, "v1.2.3")
+	st := newAgentUpdatesStore(t)
+	installAgentDistFetch(t, func(context.Context, string) (map[string][]byte, error) {
+		return agentDistTestFiles(), nil
+	})
+	web := newAgentsTestWeb(t, st, x509.NewCertPool())
+	web.srv.cfg = Config{ControlPort: 9444, AgentDistCacheDir: filepath.Join(t.TempDir(), "agent-dist")}
+	web.srv.serverSPKIPin = agentDistTestPin
+	if err := st.WithState(true, func(state *domain.State) error {
+		state.Config.ServerHost = "203.0.113.1"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return web, st
+}
+
+func postAgentToken(t *testing.T, web *Web, form url.Values) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, "/agents/token", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rw := httptest.NewRecorder()
+	web.handleAgentToken(rw, req)
+	return rw
+}
+
+func TestAgentTokenSourceServerGeneratesDistributionCommand(t *testing.T) {
+	web, st := newAgentSourceWeb(t)
+	rw := postAgentToken(t, web, url.Values{"name": {"edge-1"}, "source": {"server"}})
+	if rw.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rw.Code, rw.Body.String())
+	}
+	body := rw.Body.String()
+	for _, want := range []string{
+		"https://203.0.113.1:9444/agent-dist/v1.2.3/install-agent.sh", "-dist-base", "-dist-pin",
+		"安装与更新来源：本 Server 分发",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body does not contain %q", want)
+		}
+	}
+	if !regexp.MustCompile(`<option value="server"[^>]*selected`).MatchString(body) {
+		t.Error("submitted server source is not selected in the create form")
+	}
+	state := st.State()
+	if len(state.Tokens) != 1 {
+		t.Fatalf("tokens = %d, want 1", len(state.Tokens))
+	}
+	for _, rec := range state.Tokens {
+		if rec.DistSource != domain.DistSourceServer {
+			t.Fatalf("token DistSource = %q, want server", rec.DistSource)
+		}
+	}
+}
+
+func TestAgentTokenSourceGitHubGeneratesGitHubCommand(t *testing.T) {
+	web, st := newAgentSourceWeb(t)
+	// The configured default is server, but an explicit GitHub choice wins.
+	web.srv.cfg.AgentDistEnabled = true
+	rw := postAgentToken(t, web, url.Values{"name": {"edge-1"}, "source": {"github"}})
+	if rw.Code != http.StatusOK {
+		t.Fatalf("status = %d, body=%s", rw.Code, rw.Body.String())
+	}
+	body := rw.Body.String()
+	if !strings.Contains(body, "https://github.com/Flyinsky2004/oh-my-acme/releases/download/v1.2.3/install-agent.sh") {
+		t.Fatalf("GitHub install command missing: %s", body)
+	}
+	if strings.Contains(body, "-dist-base") || strings.Contains(body, "-dist-pin") {
+		t.Fatalf("GitHub command carries distribution flags: %s", body)
+	}
+	if !strings.Contains(body, "安装与更新来源：GitHub") {
+		t.Error("install source label is missing")
+	}
+	for _, rec := range st.State().Tokens {
+		if rec.DistSource != domain.DistSourceGitHub {
+			t.Fatalf("token DistSource = %q, want github", rec.DistSource)
+		}
+	}
+}
+
+func TestAgentTokenSourceUnavailableKeepsSubmittedChoice(t *testing.T) {
+	web, st := newAgentSourceWeb(t)
+	withServerVersion(t, "dev")
+	rw := postAgentToken(t, web, url.Values{"name": {"edge-1"}, "source": {"server"}})
+	body := rw.Body.String()
+	if !strings.Contains(body, "not available") {
+		t.Fatalf("availability error is missing: %s", body)
+	}
+	if !strings.Contains(body, `value="edge-1"`) {
+		t.Error("submitted name was not preserved")
+	}
+	tag := regexp.MustCompile(`<option value="server"[^>]*>`).FindString(body)
+	if tag == "" || !strings.Contains(tag, "selected") {
+		t.Fatalf("submitted server choice was reset after the error: %q", tag)
+	}
+	// The unavailable option must stay enabled while selected so resubmitting
+	// the same choice fails again instead of silently creating a GitHub token.
+	if strings.Contains(tag, "disabled") {
+		t.Fatalf("selected unavailable server option is disabled: %q", tag)
+	}
+	if len(st.State().Tokens) != 0 {
+		t.Fatal("failed token creation stored a token")
+	}
+}
+
+func TestAgentsPageShowsDistributionControls(t *testing.T) {
+	web, st := newAgentSourceWeb(t)
+	if err := st.WithState(true, func(state *domain.State) error {
+		state.Agents["a1"] = &domain.Agent{ID: "a1", Name: "node one", DistSource: domain.DistSourceServer}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data := web.agentsPageData(nil, false)
+	if data["DistSource"] != domain.DistSourceGitHub {
+		t.Fatalf("create-form default = %v, want github", data["DistSource"])
+	}
+	if data["ServerDistAvailable"] != true {
+		t.Fatalf("ServerDistAvailable = %v, want true", data["ServerDistAvailable"])
+	}
+	if data["ServerDistHint"] != "" {
+		t.Fatalf("ServerDistHint = %v, want empty", data["ServerDistHint"])
+	}
+	data["CSRF"] = "test-csrf"
+	var out strings.Builder
+	if err := web.tmpl.ExecuteTemplate(&out, "agents", data); err != nil {
+		t.Fatal(err)
+	}
+	body := out.String()
+	for _, want := range []string{
+		`id="agent-source" name="source"`, "安装与更新来源", "更新来源",
+		`action="/agents/a1/source"`, "GitHub 保持原有行为",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("body does not contain %q", want)
+		}
+	}
+	if !regexp.MustCompile(`<option value="server"[^>]*selected`).MatchString(body) {
+		t.Error("the Agent's effective server source is not selected in its row")
+	}
+}
+
+func TestAgentsPageShowsUnavailableDistributionHint(t *testing.T) {
+	web, st := newAgentSourceWeb(t)
+	if err := st.WithState(true, func(state *domain.State) error {
+		state.Agents["a1"] = &domain.Agent{ID: "a1", Name: "node one", DistSource: domain.DistSourceServer}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	withServerVersion(t, "dev")
+	data := web.agentsPageData(nil, false)
+	if data["ServerDistAvailable"] != false {
+		t.Fatalf("ServerDistAvailable = %v, want false", data["ServerDistAvailable"])
+	}
+	if !strings.Contains(data["ServerDistHint"].(string), "vX.Y.Z") {
+		t.Fatalf("ServerDistHint = %v", data["ServerDistHint"])
+	}
+	data["CSRF"] = "test-csrf"
+	var out strings.Builder
+	if err := web.tmpl.ExecuteTemplate(&out, "agents", data); err != nil {
+		t.Fatal(err)
+	}
+	body := out.String()
+	if !strings.Contains(body, "当前不可用，请切换为 GitHub") {
+		t.Error("unavailable server source hint is missing from the Agent row")
+	}
+	if !regexp.MustCompile(`<option value="server"[^>]*disabled`).MatchString(body) {
+		t.Error("the create form does not disable the unavailable server option")
+	}
+}
+
+func TestAgentSourceRouteUpdatesAgentAndRejectsInvalid(t *testing.T) {
+	web, st := newAgentSourceWeb(t)
+	if err := st.WithState(true, func(state *domain.State) error {
+		state.Agents["a1"] = &domain.Agent{ID: "a1", Name: "node one", DistSource: domain.DistSourceGitHub}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := web.srv.setAdminPassword("admin", "test-password"); err != nil {
+		t.Fatal(err)
+	}
+	id, csrf := loginSession(t, web, "")
+
+	// Auth and CSRF protection come from the shared middleware.
+	if rw := postWeb(web, "/agents/a1/source", "", "", url.Values{"source": {"server"}}, false, nil); rw.Code != http.StatusFound {
+		t.Fatalf("unauthenticated status = %d, want 302", rw.Code)
+	}
+	if rw := postWeb(web, "/agents/a1/source", id, "bad", url.Values{"source": {"server"}}, false, nil); rw.Code != http.StatusForbidden {
+		t.Fatalf("bad CSRF status = %d, want 403", rw.Code)
+	}
+	if got := st.State().Agents["a1"].DistSource; got != domain.DistSourceGitHub {
+		t.Fatalf("rejected request changed DistSource to %q", got)
+	}
+
+	rw := postWeb(web, "/agents/a1/source", id, csrf, url.Values{"source": {"server"}}, false, nil)
+	if rw.Code != http.StatusFound {
+		t.Fatalf("status = %d, body=%s", rw.Code, rw.Body.String())
+	}
+	if got := rw.Header().Get("Location"); got != "/agents" {
+		t.Fatalf("Location = %q, want /agents", got)
+	}
+	if got := st.State().Agents["a1"].DistSource; got != domain.DistSourceServer {
+		t.Fatalf("DistSource = %q, want server", got)
+	}
+
+	// Failures render the Agent page with a notice; they are not JSON errors.
+	for _, tt := range []struct{ name, agentID, source string }{
+		{"invalid", "a1", "bogus"},
+		{"empty", "a1", ""},
+		{"missing agent", "missing", "github"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rw := postWeb(web, "/agents/"+tt.agentID+"/source", id, csrf, url.Values{"source": {tt.source}}, false, nil)
+			if rw.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200; body=%s", rw.Code, rw.Body.String())
+			}
+			body := rw.Body.String()
+			if !strings.Contains(body, "切换更新来源失败：") {
+				t.Fatalf("notice is missing: %s", body)
+			}
+			if got := st.State().Agents["a1"].DistSource; got != domain.DistSourceServer {
+				t.Fatalf("rejected source changed DistSource to %q", got)
+			}
+		})
+	}
+
+	// Server distribution becomes unavailable: switching to it fails the same
+	// way and the previous choice stays in place.
+	withServerVersion(t, "dev")
+	rw = postWeb(web, "/agents/a1/source", id, csrf, url.Values{"source": {"server"}}, false, nil)
+	if rw.Code != http.StatusOK {
+		t.Fatalf("unavailable server status = %d, want 200; body=%s", rw.Code, rw.Body.String())
+	}
+	if !strings.Contains(rw.Body.String(), "切换更新来源失败：") {
+		t.Fatalf("notice is missing: %s", rw.Body.String())
+	}
+	if got := st.State().Agents["a1"].DistSource; got != domain.DistSourceServer {
+		t.Fatalf("rejected switch changed DistSource to %q", got)
 	}
 }
 

@@ -120,6 +120,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var agentID string
+	var distFallback bool
 	err = s.st.WithState(true, func(st *domain.State) error {
 		now := time.Now()
 		rec, ok := st.Tokens[req.Token]
@@ -145,10 +146,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			agentName = "agent-" + shortID(agentID)
 		}
 		rec.UsedAt = now
+		distSource := rec.DistSource
+		if distSource == domain.DistSourceServer && !s.agentDistAvailable() {
+			// The stored source must never outlive the capability. An empty
+			// value follows the configured default, which currently resolves to
+			// GitHub, so this Agent's Web updates keep working via GitHub.
+			distSource = ""
+			distFallback = true
+		}
 		st.Agents[agentID] = &domain.Agent{
 			ID: agentID, Name: agentName, Address: srcIP, Port: req.Port,
 			Status: domain.AgentRegistered, Version: req.Version,
-			GOOS: req.GOOS, GOARCH: req.GOARCH,
+			GOOS: req.GOOS, GOARCH: req.GOARCH, DistSource: distSource,
 			RegisteredAt: now, CertExpiresAt: agentCert.NotAfter, LastSeenAt: now,
 		}
 		// Bind the new agent to the certificates selected when the token was
@@ -178,6 +187,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		ServerCAPEM: string(s.ca.EncodeCA()),
 		ExpiresAt:   agentCert.NotAfter.Format(time.RFC3339),
 	})
+	if distFallback && s.log != nil {
+		s.log.Warn("agent registered while server distribution was unavailable; using the configured default", "agent_id", agentID)
+	}
 	if s.log != nil {
 		s.log.Info("agent registered", "agent_id", agentID, "addr", srcIP, "port", req.Port)
 	}
@@ -211,21 +223,39 @@ func parseAgentCSR(raw string) (*x509.CertificateRequest, error) {
 }
 
 // CreateAgentToken mints a one-time registration token for an agent with a
-// given name. It keeps the legacy behaviour of selecting no certificates.
+// given name. It keeps the legacy behaviour of selecting no certificates and
+// following the configured default distribution source.
 func (s *Server) CreateAgentToken(name string) (token string, agentID string, err error) {
-	return s.CreateAgentTokenWithCertificates(name, nil)
+	return s.CreateAgentTokenWithCertificatesAndSource(name, nil, "")
 }
 
-// CreateAgentTokenWithCertificates mints a one-time registration token that
-// also selects existing certificates. When the token is later consumed, the
-// registered agent ID is appended to each selected certificate's TargetAgents.
+// CreateAgentTokenWithCertificates is the legacy certificate-selecting entry
+// point; an empty source follows the configured default.
+func (s *Server) CreateAgentTokenWithCertificates(name string, certificateIDs []string) (token string, agentID string, err error) {
+	return s.CreateAgentTokenWithCertificatesAndSource(name, certificateIDs, "")
+}
+
+// CreateAgentTokenWithCertificatesAndSource mints a one-time registration
+// token that also selects existing certificates and fixes the new Agent's
+// release download source. source must be empty (follow the configured
+// default), "github" or "server"; server is accepted only while this Server
+// can actually distribute Agent releases.
 //
 // Selection is deduplicated and validated inside the same store transaction
 // that writes the token, so an unknown certificate never leaves a partial
 // token behind. An empty selection is valid and preserves the legacy
 // behaviour. The binding only happens at registration time, so an unused or
 // expired token never creates a dangling target.
-func (s *Server) CreateAgentTokenWithCertificates(name string, certificateIDs []string) (token string, agentID string, err error) {
+func (s *Server) CreateAgentTokenWithCertificatesAndSource(name string, certificateIDs []string, source string) (token string, agentID string, err error) {
+	source = strings.TrimSpace(source)
+	switch source {
+	case "", domain.DistSourceGitHub, domain.DistSourceServer:
+	default:
+		return "", "", fmt.Errorf("invalid agent distribution source %q", source)
+	}
+	if source == domain.DistSourceServer && !s.agentDistAvailable() {
+		return "", "", errors.New("server distribution is not available")
+	}
 	agentID, err = store.NewID()
 	if err != nil {
 		return "", "", err
@@ -250,6 +280,7 @@ func (s *Server) CreateAgentTokenWithCertificates(name string, certificateIDs []
 			AgentID:        agentID,
 			AgentName:      name,
 			CertificateIDs: selected,
+			DistSource:     source,
 			ExpiresAt:      time.Now().Add(10 * time.Minute),
 		}
 		return nil
@@ -257,7 +288,37 @@ func (s *Server) CreateAgentTokenWithCertificates(name string, certificateIDs []
 	if err != nil {
 		return "", "", err
 	}
+	// An explicit or configured server source warms the cache in the
+	// background; token creation never waits for or fails on the fetch.
+	effective := source
+	if effective == "" {
+		effective = s.agentDistDefaultSource()
+	}
+	if effective == domain.DistSourceServer {
+		s.prefetchAgentDist()
+	}
 	return token, agentID, nil
+}
+
+// SetAgentDistSource persists the per-Agent download source for future Web
+// updates. source must be explicit ("github" or "server"); server is accepted
+// only while this Server can distribute Agent releases. An in-flight update
+// already received its decision and is unaffected.
+func (s *Server) SetAgentDistSource(agentID, source string) error {
+	if source != domain.DistSourceGitHub && source != domain.DistSourceServer {
+		return fmt.Errorf("invalid agent distribution source %q", source)
+	}
+	if source == domain.DistSourceServer && !s.agentDistAvailable() {
+		return errors.New("server distribution is not available")
+	}
+	return s.st.WithState(true, func(st *domain.State) error {
+		agent := st.Agents[agentID]
+		if agent == nil {
+			return errNotFound
+		}
+		agent.DistSource = source
+		return nil
+	})
 }
 
 // DeleteAgent removes an agent from the store. Domain certificates drop the

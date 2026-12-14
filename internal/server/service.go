@@ -887,10 +887,16 @@ func (s *Server) updateAgent(ctx context.Context, agentID, targetVersion string)
 	if agent == nil {
 		return errNotFound
 	}
-	// Materialize the exact version before asking the Agent to download it.
-	// This runs under the caller's five-minute update budget and covers both
-	// single and batch updates.
-	if s.agentDistEnabled() {
+	// The download source is this Agent's explicit choice or the configured
+	// default. Server-source Agents get the exact version materialized first;
+	// GitHub-source Agents must not touch the cache or receive a digest. This
+	// runs under the caller's five-minute update budget and covers both single
+	// and batch updates.
+	source := s.effectiveAgentDistSource(agent)
+	if source == domain.DistSourceServer {
+		if !s.agentDistAvailable() {
+			return fmt.Errorf("server distribution is not available for agent %s", agentID)
+		}
 		if err := s.agentDistEnsure(ctx, targetVersion); err != nil {
 			return fmt.Errorf("prepare agent distribution for %s: %w", targetVersion, err)
 		}
@@ -908,8 +914,10 @@ func (s *Server) updateAgent(ctx context.Context, agentID, targetVersion string)
 	// The expected archive digest travels only over this authenticated mTLS
 	// request, whose client certificate is the Server's unique ClientAuth
 	// identity. Ordinary Agent ServerAuth certificates cannot establish it, so
-	// a compromised Agent cannot forge the digest for another target.
-	if s.agentDistEnabled() {
+	// a compromised Agent cannot forge the digest for another target. Only a
+	// server-source Agent receives it; GitHub-source Agents must not be steered
+	// to the distribution route.
+	if source == domain.DistSourceServer {
 		digest, err := s.agentDistArchiveSHA256(targetVersion, agent.GOOS, agent.GOARCH)
 		if err != nil {
 			return fmt.Errorf("prepare agent distribution digest for %s: %w", targetVersion, err)

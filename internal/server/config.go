@@ -29,10 +29,12 @@ type Config struct {
 	// internal health probes). Invalid entries are ignored.
 	ScanExemptCIDRs []string `json:"scan_exempt_cidrs,omitempty"`
 
-	// AgentDistEnabled downloads official Agent release assets from GitHub
-	// once and serves them on the control port, so targets behind restricted
-	// networks can install and update without reaching GitHub. Off by default;
-	// it also requires a stable Server release version (vX.Y.Z).
+	// AgentDistEnabled is the default download source for Agents and
+	// registration tokens without an explicit per-Agent choice: true selects
+	// the Server's cached distribution, false selects GitHub. It is not a
+	// feature gate; each Agent can choose either source in the Web UI when the
+	// Server can distribute (stable vX.Y.Z build, safe cache directory and a
+	// control-port key pin).
 	AgentDistEnabled bool `json:"agent_dist_enabled,omitempty"`
 	// AgentDistCacheDir overrides where distributed Agent release files are
 	// cached. Empty uses <data_dir>/agent-dist.

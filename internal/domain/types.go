@@ -121,6 +121,14 @@ const (
 	CertificateKindIP     = "ip"
 )
 
+// Agent distribution sources. An empty Agent or token source follows the
+// Server's configured default, which is GitHub unless agent_dist_enabled is
+// set. "github" and "server" are explicit per-Agent choices.
+const (
+	DistSourceGitHub = "github"
+	DistSourceServer = "server"
+)
+
 // Certificate is the top-level aggregate: configuration plus the current
 // issued version plus per-Agent deployment state.
 type Certificate struct {
@@ -167,6 +175,9 @@ type Agent struct {
 	CertExpiresAt       time.Time       `json:"cert_expires_at,omitempty"`
 	LastError           string          `json:"last_error,omitempty"`
 	LastSeenAt          time.Time       `json:"last_seen_at,omitempty"`
+	// DistSource selects where this Agent downloads releases: "github" or
+	// "server". Empty follows the Server default; legacy records stay empty.
+	DistSource string `json:"dist_source,omitempty"`
 }
 
 // TokenRecord is a one-time registration token.
@@ -177,9 +188,12 @@ type TokenRecord struct {
 	// CertificateIDs optionally selects existing certificates to which the
 	// newly registered agent is appended. Legacy tokens omit the field and
 	// therefore bind no certificates.
-	CertificateIDs []string  `json:"certificate_ids,omitempty"`
-	ExpiresAt      time.Time `json:"expires_at"`
-	UsedAt         time.Time `json:"used_at,omitempty"`
+	CertificateIDs []string `json:"certificate_ids,omitempty"`
+	// DistSource is copied to the Agent created at registration. Empty follows
+	// the Server default.
+	DistSource string    `json:"dist_source,omitempty"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	UsedAt     time.Time `json:"used_at,omitempty"`
 }
 
 // TokenConsumable reports whether the token is still valid for a registration.

@@ -41,17 +41,25 @@ func (s *Server) AgentInstallCommand(name, token string) string {
 	return s.AgentInstallCommandWithSudo(name, token, true)
 }
 
-// AgentInstallCommandWithSudo builds the install command. includeSudo only
-// changes the outermost elevation prefix ("sudo bash -c" vs "bash -c"); the
-// bootstrap script, pinned download sources, checksum verification, private
-// temporary directory and every quoted argument are identical in both
-// variants. A released server downloads the installer from its own immutable
-// GitHub Release and pins the Agent to the same version, avoiding protocol
-// drift. When optional Agent distribution is enabled, the installer and
-// checksums come from the control port instead and the bootstrap pins that
-// TLS key, so targets need no GitHub access. Development builds use
-// main/latest without a distribution URL.
+// AgentInstallCommandWithSudo is the legacy entry point; an empty source
+// follows the configured default distribution source.
 func (s *Server) AgentInstallCommandWithSudo(name, token string, includeSudo bool) string {
+	return s.AgentInstallCommandWithSource(name, token, "", includeSudo)
+}
+
+// AgentInstallCommandWithSource builds the install command. source is the
+// fixed "github" or "server" choice from the authenticated Web form; empty
+// follows the configured default. includeSudo only changes the outermost
+// elevation prefix ("sudo bash -c" vs "bash -c"); the bootstrap script, pinned
+// download sources, checksum verification, private temporary directory and
+// every quoted argument are identical in both variants. A released server
+// downloads the installer from its own immutable GitHub Release and pins the
+// Agent to the same version, avoiding protocol drift. When the effective
+// source is server and this Server can distribute, the installer and checksums
+// come from the control port instead and the bootstrap pins that TLS key, so
+// targets need no GitHub access. Development builds use main/latest without a
+// distribution URL.
+func (s *Server) AgentInstallCommandWithSource(name, token, source string, includeSudo bool) string {
 	host := strings.TrimSpace(s.st.State().Config.ServerHost)
 	if host == "" {
 		// Interface enumeration can be unavailable in a restricted environment.
@@ -68,11 +76,15 @@ func (s *Server) AgentInstallCommandWithSudo(name, token string, includeSudo boo
 	versionArg := ""
 	distPin := ""
 	distArgs := ""
+	effectiveSource := source
+	if effectiveSource == "" {
+		effectiveSource = s.agentDistDefaultSource()
+	}
 	if Version != "" && Version != "dev" {
 		installerURL = fmt.Sprintf("https://github.com/Flyinsky2004/oh-my-acme/releases/download/%s/install-agent.sh", Version)
 		checksumURL = fmt.Sprintf("https://github.com/Flyinsky2004/oh-my-acme/releases/download/%s/checksums.txt", Version)
 		versionArg = " -version " + shellQuote(Version)
-		if s.agentDistEnabled() && s.serverSPKIPin != "" {
+		if effectiveSource == domain.DistSourceServer && s.agentDistAvailable() && s.serverSPKIPin != "" {
 			distBase := control + "/agent-dist/" + Version
 			installerURL = distBase + "/install-agent.sh"
 			checksumURL = distBase + "/checksums.txt"
@@ -227,20 +239,14 @@ func New(cfg Config, log *slog.Logger, st *store.Store, ca *pki.CA, clientCert *
 	}
 	s.ensureDefaults()
 	s.tg = newTelegramController(s)
-	if s.cfg.AgentDistEnabled && stableReleaseTag(Version) && !s.agentDistRootTrusted() && s.log != nil {
+	s.serverSPKIPin = spkiPin(serverIdentity.Cert)
+	if stableReleaseTag(Version) && s.agentDistWanted() && !s.agentDistRootTrusted() && s.log != nil {
 		s.log.Warn("agent distribution disabled: cache directory is not a private real directory", "path", s.agentDistRoot())
 	}
-	s.serverSPKIPin = spkiPin(serverIdentity.Cert)
-	if s.agentDistEnabled() {
-		// Warm the release cache in the background; installs and updates also
-		// ensure the exact version they need on demand.
-		s.Go(func(ctx context.Context) {
-			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
-			defer cancel()
-			if err := s.agentDistEnsure(ctx, Version); err != nil && s.log != nil {
-				s.log.Warn("agent distribution prefetch failed", "version", Version, "err", err)
-			}
-		})
+	if s.agentDistAvailable() && s.agentDistWanted() {
+		// Warm the release cache in the background only when the feature is in
+		// use; installs and updates also ensure the exact version on demand.
+		s.prefetchAgentDist()
 	}
 	return s, nil
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Flyinsky2004/oh-my-acme/internal/domain"
 	"github.com/Flyinsky2004/oh-my-acme/internal/updater"
 )
 
@@ -49,11 +50,92 @@ type agentDistFetch struct {
 	err  error
 }
 
-// agentDistEnabled reports whether this Server may distribute Agent release
-// files: the operator enabled it, the running binary is a stable release, and
-// the cache root is a private real directory. It fails closed.
-func (s *Server) agentDistEnabled() bool {
-	return s.cfg.AgentDistEnabled && stableReleaseTag(Version) && s.agentDistRootTrusted()
+// agentDistAvailable reports whether this Server can distribute Agent release
+// files at all: the running binary is a stable release, the cache root is a
+// private real directory, and the control-port key pin is known. It fails
+// closed and does not depend on any per-Agent choice.
+func (s *Server) agentDistAvailable() bool {
+	return stableReleaseTag(Version) && s.agentDistRootTrusted() && s.serverSPKIPin != ""
+}
+
+// agentDistDefaultSource is the source for Agents and tokens without an
+// explicit choice. agent_dist_enabled is only this default, not a feature gate.
+func (s *Server) agentDistDefaultSource() string {
+	if s.cfg.AgentDistEnabled && s.agentDistAvailable() {
+		return domain.DistSourceServer
+	}
+	return domain.DistSourceGitHub
+}
+
+// effectiveAgentDistSource resolves one Agent's download source. Legacy Agents
+// have no explicit value and therefore follow the configured default.
+func (s *Server) effectiveAgentDistSource(agent *domain.Agent) string {
+	if agent != nil && (agent.DistSource == domain.DistSourceGitHub || agent.DistSource == domain.DistSourceServer) {
+		return agent.DistSource
+	}
+	return s.agentDistDefaultSource()
+}
+
+// agentDistSourceLabel returns the user-facing name of a distribution source.
+func agentDistSourceLabel(source string) string {
+	if source == domain.DistSourceServer {
+		return "本 Server 分发"
+	}
+	return "GitHub"
+}
+
+// agentDistHint explains why server distribution cannot be selected. It is
+// empty when the capability is available.
+func (s *Server) agentDistHint() string {
+	if s.agentDistAvailable() {
+		return ""
+	}
+	if !stableReleaseTag(Version) {
+		return "当前 Server 不是 vX.Y.Z 正式版本，暂不支持服务端分发。"
+	}
+	if !s.agentDistRootTrusted() {
+		return "Server 分发缓存目录不安全（需真实目录、属主为运行用户、组/其他用户不可写），请检查配置。"
+	}
+	return "无法生成服务端分发安装命令。"
+}
+
+// agentDistWanted reports whether the configured default, a registered Agent
+// or a still-consumable registration token uses server distribution. Startup
+// only prefetches and the public route only exists for a feature in use.
+func (s *Server) agentDistWanted() bool {
+	if s.cfg.AgentDistEnabled {
+		return true
+	}
+	if s.st == nil {
+		return false
+	}
+	state := s.st.State()
+	for _, agent := range state.Agents {
+		if s.effectiveAgentDistSource(agent) == domain.DistSourceServer {
+			return true
+		}
+	}
+	for _, token := range state.Tokens {
+		if token != nil && token.DistSource == domain.DistSourceServer && token.TokenConsumable() {
+			return true
+		}
+	}
+	return false
+}
+
+// prefetchAgentDist warms the running version's cache without blocking the
+// caller. It silently does nothing when distribution is unavailable.
+func (s *Server) prefetchAgentDist() {
+	if !s.agentDistAvailable() || s.ctx == nil {
+		return
+	}
+	s.Go(func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		if err := s.agentDistEnsure(ctx, Version); err != nil && s.log != nil {
+			s.log.Warn("agent distribution prefetch failed", "version", Version, "err", err)
+		}
+	})
 }
 
 func stableReleaseTag(tag string) bool {
@@ -275,13 +357,15 @@ func (s *Server) recordAgentDistRouteFailure(tag string) {
 	s.agentDistRouteFailures[tag] = time.Now()
 }
 
-// handleAgentDist serves one cached release file. Only the four fixed file
-// names for a validated stable tag are accepted. On-demand fetching is limited
-// to the running Server version (the one install commands reference); other
-// versions are served only from an already complete cache, so unauthenticated
-// requests cannot make the Server fetch arbitrary tags.
+// handleAgentDist serves one cached release file. The route exists only while
+// server distribution is in use (configured default, a server-source Agent or
+// a consumable server-source token) and only the four fixed file names for a
+// validated stable tag are accepted. On-demand fetching is limited to the
+// running Server version (the one install commands reference); other versions
+// are served only from an already complete cache, so unauthenticated requests
+// cannot make the Server fetch arbitrary tags.
 func (s *Server) handleAgentDist(w http.ResponseWriter, r *http.Request) {
-	if !s.agentDistEnabled() {
+	if !s.agentDistAvailable() || !s.agentDistWanted() {
 		http.NotFound(w, r)
 		return
 	}

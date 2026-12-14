@@ -60,7 +60,7 @@ func (i *Issuer) issueIP(ctx context.Context, opts IssueOptions) (issueResult, [
 	opts.logf("正在检查 ACME 目录的 %q profile", ipShortLivedProfile)
 	dir, err := client.GetDirectory(ctx)
 	if err != nil {
-		return issueResult{}, nil, fmt.Errorf("load ACME directory: %w", err)
+		return issueResult{}, nil, safeACMEError("load ACME directory", err)
 	}
 	if dir.Meta == nil {
 		return issueResult{}, nil, errors.New("ACME server does not advertise profiles; IP issuance requires the shortlived profile")
@@ -85,7 +85,7 @@ func (i *Issuer) issueIP(ctx context.Context, opts IssueOptions) (issueResult, [
 	}
 	chains, err := client.ObtainCertificate(ctx, params)
 	if err != nil {
-		return issueResult{}, nil, fmt.Errorf("obtain IP certificate: %s", adapter.redact(err.Error()))
+		return issueResult{}, nil, safeACMEError("obtain IP certificate", err)
 	}
 	if len(chains) == 0 {
 		return issueResult{}, nil, errors.New("ACME server returned no certificate chain")
@@ -124,8 +124,9 @@ func (i *Issuer) issueIP(ctx context.Context, opts IssueOptions) (issueResult, [
 	}, nil, nil
 }
 
-// validateIPIssueOptions enforces the single-identifier IP contract and
-// returns the normalized address.
+// validateIPIssueOptions enforces the shared IP contract: IPAddress,
+// RootDomain and the single SAN entry must all be the same canonical public
+// IP, and SAN must contain exactly that one entry.
 func validateIPIssueOptions(opts IssueOptions) (netip.Addr, error) {
 	if opts.HTTP01 == nil {
 		return netip.Addr{}, errors.New("IP issuance requires an HTTP-01 solver")
@@ -134,15 +135,14 @@ func validateIPIssueOptions(opts IssueOptions) (netip.Addr, error) {
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("invalid public IP: %w", err)
 	}
-	if opts.RootDomain == "" {
-		return netip.Addr{}, errors.New("IP issuance requires RootDomain to equal the IP address")
+	if opts.IPAddress != normalized {
+		return netip.Addr{}, errors.New("IPAddress must be the canonical public IP form")
 	}
-	root, err := domain.NormalizePublicIP(opts.RootDomain)
-	if err != nil || root != normalized {
-		return netip.Addr{}, errors.New("RootDomain must equal the normalized public IP address")
+	if opts.RootDomain != normalized {
+		return netip.Addr{}, errors.New("RootDomain must equal the canonical public IP")
 	}
-	if len(opts.SAN) != 0 {
-		return netip.Addr{}, errors.New("IP issuance must not include DNS SANs; mixed IP and DNS orders are not supported")
+	if len(opts.SAN) != 1 || opts.SAN[0] != normalized {
+		return netip.Addr{}, errors.New("SAN must contain exactly one entry equal to the canonical public IP")
 	}
 	ip, err := netip.ParseAddr(normalized)
 	if err != nil {
@@ -190,7 +190,7 @@ func (i *Issuer) loadOrCreateAccount(ctx context.Context, client *acmez.Client, 
 	}
 	var problem acmex.Problem
 	if !errors.As(err, &problem) || problem.Type != acmex.ProblemTypeAccountDoesNotExist {
-		return acmex.Account{}, fmt.Errorf("look up ACME account: %s", redactACMEError(err))
+		return acmex.Account{}, safeACMEError("look up ACME account", err)
 	}
 	if email != "" {
 		base.Contact = []string{"mailto:" + email}
@@ -198,7 +198,7 @@ func (i *Issuer) loadOrCreateAccount(ctx context.Context, client *acmez.Client, 
 	base.TermsOfServiceAgreed = true
 	created, err := client.NewAccount(ctx, base)
 	if err != nil {
-		return acmex.Account{}, fmt.Errorf("register ACME account: %s", redactACMEError(err))
+		return acmex.Account{}, safeACMEError("register ACME account", err)
 	}
 	if created.Status != acmex.StatusValid {
 		return acmex.Account{}, fmt.Errorf("ACME account status %q is not valid", created.Status)
@@ -210,14 +210,18 @@ func (i *Issuer) loadOrCreateAccount(ctx context.Context, client *acmez.Client, 
 // http01Adapter forwards the ACME library's challenge lifecycle to the Server
 // solver. The library calls CleanUp exactly once after Present (including on
 // failure), so the adapter never cleans up on its own to avoid duplicates.
+// The cleanup challenge object may come from the initiate response (which can
+// omit keyAuthorization) or be zero after an initiate failure, so the adapter
+// replays only the token/key authorization it recorded when Present ran.
 type http01Adapter struct {
 	solver HTTP01Solver
 	ip     netip.Addr
 	logf   func(format string, args ...any)
 	logger *slog.Logger
 
-	mu      sync.Mutex
-	secrets []string
+	mu        sync.Mutex
+	presented map[string]string // token -> key authorization actually presented
+	secrets   []string
 }
 
 func (a *http01Adapter) Present(ctx context.Context, ch acmex.Challenge) error {
@@ -234,6 +238,14 @@ func (a *http01Adapter) Present(ctx context.Context, ch acmex.Challenge) error {
 		return errors.New("ACME challenge is missing token or key authorization")
 	}
 	a.remember(ch.Token, ch.KeyAuthorization)
+	// Record before invoking the solver: if the response is lost after the
+	// request was sent, the library's deferred CleanUp must still remove it.
+	a.mu.Lock()
+	if a.presented == nil {
+		a.presented = map[string]string{}
+	}
+	a.presented[ch.Token] = ch.KeyAuthorization
+	a.mu.Unlock()
 	if err := a.solver.Present(ctx, ch.Token, ch.KeyAuthorization); err != nil {
 		return fmt.Errorf("present http-01 challenge: %s", a.redact(err.Error()))
 	}
@@ -241,13 +253,19 @@ func (a *http01Adapter) Present(ctx context.Context, ch acmex.Challenge) error {
 }
 
 func (a *http01Adapter) CleanUp(ctx context.Context, ch acmex.Challenge) error {
-	if a.solver == nil || ch.Token == "" || ch.KeyAuthorization == "" {
+	if a.solver == nil {
+		return nil
+	}
+	token, keyAuthorization, ok := a.takePresented(ch)
+	if !ok {
+		// Never clean a challenge this adapter did not present, and never
+		// clean a different token than the one recorded.
 		return nil
 	}
 	// Cleanup must survive cancellation of the issuance context.
 	cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ipCleanupTimeout)
 	defer cancel()
-	if err := a.solver.CleanUp(cctx, ch.Token, ch.KeyAuthorization); err != nil {
+	if err := a.solver.CleanUp(cctx, token, keyAuthorization); err != nil {
 		message := a.redact(err.Error())
 		if a.logf != nil {
 			a.logf("HTTP-01 清理失败: %s", message)
@@ -256,6 +274,36 @@ func (a *http01Adapter) CleanUp(ctx context.Context, ch acmex.Challenge) error {
 		return errors.New("http-01 cleanup failed")
 	}
 	return nil
+}
+
+// takePresented returns the recorded token/key authorization for a cleanup
+// call exactly once. With a token it must match; a zero challenge after an
+// initiate failure falls back to the single outstanding presentation.
+func (a *http01Adapter) takePresented(ch acmex.Challenge) (token, keyAuthorization string, ok bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if len(a.presented) == 0 {
+		return "", "", false
+	}
+	if ch.Token != "" {
+		recorded, found := a.presented[ch.Token]
+		if !found {
+			return "", "", false
+		}
+		if ch.KeyAuthorization != "" && ch.KeyAuthorization != recorded {
+			return "", "", false
+		}
+		delete(a.presented, ch.Token)
+		return ch.Token, recorded, true
+	}
+	if len(a.presented) != 1 {
+		return "", "", false
+	}
+	for recordedToken, recorded := range a.presented {
+		delete(a.presented, recordedToken)
+		return recordedToken, recorded, true
+	}
+	return "", "", false
 }
 
 func (a *http01Adapter) remember(values ...string) {
@@ -279,12 +327,25 @@ func (a *http01Adapter) redact(text string) string {
 	return text
 }
 
-func redactACMEError(err error) string {
+// safeACMEError keeps only local stage context, context cancellation and a
+// standard ACME problem type/status. It never forwards err.Error() or
+// Problem.Detail: acmez formats raw response bodies into its errors (including
+// raw='%s' in acme/http.go), which may contain external content.
+func safeACMEError(stage string, err error) error {
+	switch {
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("%s: %w", stage, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("%s: %w", stage, context.DeadlineExceeded)
+	}
 	var problem acmex.Problem
 	if errors.As(err, &problem) {
-		return fmt.Sprintf("ACME problem %s (status %d): %s", problem.Type, problem.Status, problem.Detail)
+		if strings.HasPrefix(problem.Type, "urn:ietf:params:acme:error:") {
+			return fmt.Errorf("%s: ACME problem %s (status %d)", stage, problem.Type, problem.Status)
+		}
+		return fmt.Errorf("%s: ACME problem (status %d)", stage, problem.Status)
 	}
-	return err.Error()
+	return fmt.Errorf("%s failed without a standard ACME problem", stage)
 }
 
 // ipCSRSource generates the leaf key lazily after validation and returns a CSR

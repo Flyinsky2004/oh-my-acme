@@ -75,7 +75,8 @@ type IssueOptions struct {
 	KeyType      domain.KeyType
 	DNSSleepSecs int
 	// IPAddress switches issuance to the IP (HTTP-01, shortlived profile) mode.
-	// When set, RootDomain must equal it and SAN must be empty.
+	// When set, IPAddress, RootDomain and the single SAN entry must all be the
+	// same canonical public IP; SAN must contain exactly that one entry.
 	IPAddress string
 	// HTTP01 presents and cleans up a single challenge on the target Agent.
 	// Required (and only used) in IP mode.

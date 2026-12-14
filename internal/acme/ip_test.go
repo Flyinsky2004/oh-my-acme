@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Flyinsky2004/oh-my-acme/internal/domain"
+	acmex "github.com/mholt/acmez/v3/acme"
 )
 
 // These tests are offline: the ACME server is an in-process fake, the Agent
@@ -93,6 +94,8 @@ type fakeACMEServer struct {
 	profiles        map[string]string
 	existingAccount bool
 	offerHTTP01     bool
+	authzIdentifier string
+	failInitiate    bool
 
 	mu              sync.Mutex
 	challenged      bool
@@ -243,6 +246,9 @@ func (f *fakeACMEServer) handleAuthorization(w http.ResponseWriter, r *http.Requ
 	f.mu.Lock()
 	challenged := f.challenged
 	value := f.identifierValue
+	if f.authzIdentifier != "" {
+		value = f.authzIdentifier
+	}
 	f.mu.Unlock()
 
 	status := "pending"
@@ -271,7 +277,19 @@ func (f *fakeACMEServer) handleAuthorization(w http.ResponseWriter, r *http.Requ
 func (f *fakeACMEServer) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.challenged = true
+	failInitiate := f.failInitiate
 	f.mu.Unlock()
+	if failInitiate {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.Header().Set("Replay-Nonce", "fake-nonce")
+		w.WriteHeader(http.StatusInternalServerError)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"type":   "urn:ietf:params:acme:error:serverInternal",
+			"detail": "initiate failed raw='external-body'",
+			"status": http.StatusInternalServerError,
+		})
+		return
+	}
 	writeFakeJSON(w, http.StatusOK, map[string]any{
 		"type":   "http-01",
 		"url":    f.base + "/challenge/1",
@@ -396,33 +414,58 @@ func TestValidateIPIssueOptions(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name:   "IPv4",
-			opts:   IssueOptions{IPAddress: "8.8.8.8", RootDomain: "8.8.8.8", HTTP01: solver},
+			name:   "IPv4 canonical",
+			opts:   IssueOptions{IPAddress: "8.8.8.8", RootDomain: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver},
 			wantIP: "8.8.8.8",
 		},
 		{
-			name:   "IPv6 equivalent spelling",
-			opts:   IssueOptions{IPAddress: "2606:4700:4700::1111", RootDomain: "2606:4700:4700:0:0:0:0:1111", HTTP01: solver},
+			name:   "IPv6 canonical",
+			opts:   IssueOptions{IPAddress: "2606:4700:4700::1111", RootDomain: "2606:4700:4700::1111", SAN: []string{"2606:4700:4700::1111"}, HTTP01: solver},
 			wantIP: "2606:4700:4700::1111",
 		},
 		{
 			name:    "missing solver",
-			opts:    IssueOptions{IPAddress: "8.8.8.8", RootDomain: "8.8.8.8"},
+			opts:    IssueOptions{IPAddress: "8.8.8.8", RootDomain: "8.8.8.8", SAN: []string{"8.8.8.8"}},
 			wantErr: true,
 		},
 		{
 			name:    "invalid address",
-			opts:    IssueOptions{IPAddress: "10.0.0.1", RootDomain: "10.0.0.1", HTTP01: solver},
+			opts:    IssueOptions{IPAddress: "10.0.0.1", RootDomain: "10.0.0.1", SAN: []string{"10.0.0.1"}, HTTP01: solver},
 			wantErr: true,
 		},
 		{
 			name:    "missing root domain",
-			opts:    IssueOptions{IPAddress: "8.8.8.8", HTTP01: solver},
+			opts:    IssueOptions{IPAddress: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver},
 			wantErr: true,
 		},
 		{
 			name:    "root domain mismatch",
-			opts:    IssueOptions{IPAddress: "8.8.8.8", RootDomain: "1.1.1.1", HTTP01: solver},
+			opts:    IssueOptions{IPAddress: "8.8.8.8", RootDomain: "1.1.1.1", SAN: []string{"8.8.8.8"}, HTTP01: solver},
+			wantErr: true,
+		},
+		{
+			name:    "non-canonical root domain",
+			opts:    IssueOptions{IPAddress: "2606:4700:4700::1111", RootDomain: "2606:4700:4700:0:0:0:0:1111", SAN: []string{"2606:4700:4700::1111"}, HTTP01: solver},
+			wantErr: true,
+		},
+		{
+			name:    "non-canonical IPAddress",
+			opts:    IssueOptions{IPAddress: " 8.8.8.8 ", RootDomain: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver},
+			wantErr: true,
+		},
+		{
+			name:    "empty SAN",
+			opts:    IssueOptions{IPAddress: "8.8.8.8", RootDomain: "8.8.8.8", HTTP01: solver},
+			wantErr: true,
+		},
+		{
+			name:    "duplicate SAN",
+			opts:    IssueOptions{IPAddress: "8.8.8.8", RootDomain: "8.8.8.8", SAN: []string{"8.8.8.8", "8.8.8.8"}, HTTP01: solver},
+			wantErr: true,
+		},
+		{
+			name:    "non-canonical SAN",
+			opts:    IssueOptions{IPAddress: "2606:4700:4700::1111", RootDomain: "2606:4700:4700::1111", SAN: []string{"2606:4700:4700:0:0:0:0:1111"}, HTTP01: solver},
 			wantErr: true,
 		},
 		{
@@ -651,6 +694,7 @@ func TestIPIssueWithFakeACME(t *testing.T) {
 				CertID:       "cert-1",
 				RootDomain:   c.ip,
 				IPAddress:    c.ip,
+				SAN:          []string{c.ip},
 				HTTP01:       solver,
 				DirectoryURL: fake.base + "/dir",
 				AccountEmail: "ops@example.com",
@@ -720,7 +764,7 @@ func TestIPIssueRequiresShortLivedProfile(t *testing.T) {
 	issuer := newTestIssuer(t, fake.base+"/dir")
 
 	_, _, err := issuer.Issue(context.Background(), IssueOptions{
-		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", HTTP01: solver,
+		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver,
 		KeyType: domain.KeyTypeEC256,
 	})
 	if err == nil || !strings.Contains(err.Error(), "shortlived") {
@@ -741,7 +785,7 @@ func TestIPIssueFailsWithoutHTTP01Challenge(t *testing.T) {
 	issuer := newTestIssuer(t, fake.base+"/dir")
 
 	_, _, err := issuer.Issue(context.Background(), IssueOptions{
-		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", HTTP01: solver,
+		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver,
 		KeyType: domain.KeyTypeEC256,
 	})
 	if err == nil {
@@ -758,7 +802,7 @@ func TestIPIssuePresentFailureCleansUp(t *testing.T) {
 	issuer := newTestIssuer(t, fake.base+"/dir")
 
 	_, _, err := issuer.Issue(context.Background(), IssueOptions{
-		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", HTTP01: solver,
+		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver,
 		KeyType: domain.KeyTypeEC256,
 	})
 	if err == nil {
@@ -780,7 +824,7 @@ func TestIPIssueCancellationCleansUp(t *testing.T) {
 	issuer := newTestIssuer(t, fake.base+"/dir")
 
 	_, _, err := issuer.Issue(ctx, IssueOptions{
-		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", HTTP01: solver,
+		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver,
 		KeyType: domain.KeyTypeEC256,
 	})
 	if err == nil {
@@ -801,7 +845,7 @@ func TestIPIssueCleanupFailureKeepsCertificate(t *testing.T) {
 	issuer := newTestIssuer(t, fake.base+"/dir")
 
 	res, _, err := issuer.Issue(context.Background(), IssueOptions{
-		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", HTTP01: solver,
+		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver,
 		KeyType: domain.KeyTypeEC256,
 	})
 	if err != nil {
@@ -809,5 +853,168 @@ func TestIPIssueCleanupFailureKeepsCertificate(t *testing.T) {
 	}
 	if res.Serial == "" {
 		t.Error("issueResult has no serial after cleanup failure")
+	}
+}
+
+func TestIPIssueInvalidChallengeIdentifierSkipsCleanup(t *testing.T) {
+	fake := newFakeACMEServer(t, map[string]string{"shortlived": "short-lived certificates"}, true)
+	fake.authzIdentifier = "1.1.1.1"
+	solver := &fakeSolver{}
+	issuer := newTestIssuer(t, fake.base+"/dir")
+
+	_, _, err := issuer.Issue(context.Background(), IssueOptions{
+		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver,
+		KeyType: domain.KeyTypeEC256,
+	})
+	if err == nil {
+		t.Fatal("Issue succeeded with a mismatched challenge identifier")
+	}
+	if present, cleanup, _ := solver.calls(); len(present) != 0 || len(cleanup) != 0 {
+		t.Errorf("invalid challenge reached the solver: present=%v cleanup=%v", present, cleanup)
+	}
+}
+
+func TestIPIssueInitiateFailureCleansUp(t *testing.T) {
+	fake := newFakeACMEServer(t, map[string]string{"shortlived": "short-lived certificates"}, true)
+	fake.failInitiate = true
+	solver := &fakeSolver{}
+	issuer := newTestIssuer(t, fake.base+"/dir")
+
+	_, _, err := issuer.Issue(context.Background(), IssueOptions{
+		RootDomain: "8.8.8.8", IPAddress: "8.8.8.8", SAN: []string{"8.8.8.8"}, HTTP01: solver,
+		KeyType: domain.KeyTypeEC256,
+	})
+	if err == nil {
+		t.Fatal("Issue succeeded despite a failed challenge initiation")
+	}
+	present, cleanup, cleanupCtxErr := solver.calls()
+	if len(present) != 1 || len(cleanup) != 1 || present[0] != cleanup[0] {
+		t.Fatalf("cleanup after failed initiate: present=%v cleanup=%v", present, cleanup)
+	}
+	if cleanupCtxErr != nil {
+		t.Errorf("cleanup context was cancelled: %v", cleanupCtxErr)
+	}
+}
+
+func newTestAdapter(t *testing.T, solver HTTP01Solver) *http01Adapter {
+	t.Helper()
+	return &http01Adapter{
+		solver: solver,
+		ip:     netip.MustParseAddr("8.8.8.8"),
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+}
+
+func TestHTTP01AdapterCleanupUsesRecordedMaterial(t *testing.T) {
+	solver := &fakeSolver{}
+	adapter := newTestAdapter(t, solver)
+	presented := acmex.Challenge{
+		Type:             acmex.ChallengeTypeHTTP01,
+		Token:            "token-1",
+		KeyAuthorization: "token-1.thumbprint",
+		Identifier:       acmex.Identifier{Type: "ip", Value: "8.8.8.8"},
+	}
+	if err := adapter.Present(context.Background(), presented); err != nil {
+		t.Fatalf("Present: %v", err)
+	}
+	// ACME servers do not echo keyAuthorization in the initiate response.
+	if err := adapter.CleanUp(context.Background(), acmex.Challenge{
+		Type:  acmex.ChallengeTypeHTTP01,
+		Token: "token-1",
+	}); err != nil {
+		t.Fatalf("CleanUp: %v", err)
+	}
+	present, cleanup, cleanupCtxErr := solver.calls()
+	if len(present) != 1 || len(cleanup) != 1 || present[0] != cleanup[0] {
+		t.Fatalf("cleanup did not use the recorded material: present=%v cleanup=%v", present, cleanup)
+	}
+	if cleanupCtxErr != nil {
+		t.Errorf("cleanup context was cancelled: %v", cleanupCtxErr)
+	}
+	if err := adapter.CleanUp(context.Background(), acmex.Challenge{Token: "token-1"}); err != nil {
+		t.Fatalf("second CleanUp: %v", err)
+	}
+	if _, cleanupAgain, _ := solver.calls(); len(cleanupAgain) != 1 {
+		t.Errorf("duplicate cleanup calls: %v", cleanupAgain)
+	}
+}
+
+func TestHTTP01AdapterCleanupRequiresMatchingPresentation(t *testing.T) {
+	solver := &fakeSolver{}
+	adapter := newTestAdapter(t, solver)
+
+	invalid := acmex.Challenge{
+		Type: acmex.ChallengeTypeHTTP01, Token: "bad-token", KeyAuthorization: "bad-token.thumb",
+		Identifier: acmex.Identifier{Type: "ip", Value: "1.1.1.1"},
+	}
+	if err := adapter.Present(context.Background(), invalid); err == nil {
+		t.Fatal("Present accepted a mismatched identifier")
+	}
+	if err := adapter.CleanUp(context.Background(), invalid); err != nil {
+		t.Fatalf("CleanUp after rejected Present: %v", err)
+	}
+	if present, cleanup, _ := solver.calls(); len(present) != 0 || len(cleanup) != 0 {
+		t.Fatalf("rejected challenge reached the solver: present=%v cleanup=%v", present, cleanup)
+	}
+
+	valid := acmex.Challenge{
+		Type: acmex.ChallengeTypeHTTP01, Token: "adapter-token", KeyAuthorization: "adapter-token.thumb",
+		Identifier: acmex.Identifier{Type: "ip", Value: "8.8.8.8"},
+	}
+	if err := adapter.Present(context.Background(), valid); err != nil {
+		t.Fatalf("Present: %v", err)
+	}
+	mismatched := acmex.Challenge{
+		Type: acmex.ChallengeTypeHTTP01, Token: "adapter-token", KeyAuthorization: "adapter-token.other",
+	}
+	if err := adapter.CleanUp(context.Background(), mismatched); err != nil {
+		t.Fatalf("CleanUp with mismatched key authorization: %v", err)
+	}
+	if _, cleanup, _ := solver.calls(); len(cleanup) != 0 {
+		t.Fatalf("mismatched key authorization was cleaned: %v", cleanup)
+	}
+	if err := adapter.CleanUp(context.Background(), acmex.Challenge{
+		Type:  acmex.ChallengeTypeHTTP01,
+		Token: "adapter-token",
+	}); err != nil {
+		t.Fatalf("CleanUp: %v", err)
+	}
+	present, cleanup, _ := solver.calls()
+	if len(present) != 1 || len(cleanup) != 1 || cleanup[0] != present[0] {
+		t.Fatalf("matching cleanup = %v, present = %v", cleanup, present)
+	}
+}
+
+func TestSafeACMEErrorRedactsExternalContent(t *testing.T) {
+	problem := acmex.Problem{
+		Type:   "urn:ietf:params:acme:error:unauthorized",
+		Status: http.StatusForbidden,
+		Detail: "raw='external-body-token'",
+	}
+	message := safeACMEError("obtain IP certificate", problem).Error()
+	if strings.Contains(message, "external-body-token") || strings.Contains(message, "raw=") {
+		t.Errorf("safeACMEError leaked external content: %q", message)
+	}
+	if !strings.Contains(message, "unauthorized") || !strings.Contains(message, "403") {
+		t.Errorf("safeACMEError lost standard type/status: %q", message)
+	}
+
+	plain := errors.New("HTTP 500: raw='external-body'")
+	message = safeACMEError("load ACME directory", plain).Error()
+	if strings.Contains(message, "external-body") || strings.Contains(message, "raw=") {
+		t.Errorf("safeACMEError leaked a raw error: %q", message)
+	}
+
+	nonStandard := acmex.Problem{Type: "not-standard external-body", Status: http.StatusBadRequest}
+	message = safeACMEError("register ACME account", nonStandard).Error()
+	if strings.Contains(message, "external-body") {
+		t.Errorf("safeACMEError leaked a non-standard type: %q", message)
+	}
+	if !strings.Contains(message, "400") {
+		t.Errorf("safeACMEError lost status: %q", message)
+	}
+
+	if !errors.Is(safeACMEError("obtain IP certificate", context.Canceled), context.Canceled) {
+		t.Error("safeACMEError did not preserve context cancellation")
 	}
 }

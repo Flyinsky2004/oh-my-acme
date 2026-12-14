@@ -173,18 +173,18 @@
 **判断测试字面量是否发生替换时，先用 Git 对象核实原值。**
 - 2026-12-14 的 IP 签发任务在 `4e49678` 误把测试样例记成未知值，导致历史条目次数多计一次。具体显示差异来源待查，未发现凭据泄露证据。另一次在 `c4bb1a5` 中对 Agent HTTP-01 注释与字符类的显示异常也直接归因于工具替换，原草稿未提交，实际原因待查。
 - 修复的 commit：`5b86dcb`，本轮对照本地修订前后的测试文件，恢复原条目与原次数。Agent 分支在 `b1910b7` 更正归因。
-- Done right: 逐项比较 `b7d652f` 与 `ed8895f` 的测试字面量。三处修改均只把虚构的 good-token 换成 adapter-token，其他内容一致。未核对前不将显示异常归因为文件被改写。
+- Done right: 逐项比较本地修订前的临时提交 `b7d652f` 与 `ed8895f` 的测试字面量。三处修改均只把虚构的 good-token 换成 adapter-token，其他内容一致。未核对前不将显示异常归因为文件被改写。
 - Seen 2× (2026-12-14, 2026-12-14).
 
 **可选功能的无效配置只能禁用该功能，不能阻止 Agent 启动或影响既有域名部署。**
 - 2026-12-14 验收发现提交 `c4bb1a5` 的 `New` 对无效 `http01_webroot` 直接返回错误，Agent 无法启动，违背 SPEC 第 4 节“非法配置也要在发布前失败且不影响旧域名服务”的要求。
 - 修复的 commit：`b1910b7`，`New` 记录不含路径的安全警告并仅禁用 HTTP-01，挑战请求保持固定的 409。
-- Done right: `TestNewDisablesInvalidHTTP01Webroot` 覆盖相对、非规范、缺失、普通文件、符号链接、组或其他用户可写的目录，均要求启动成功且请求返回 409。复审发现 `b1910b7` 的夹具漏填 AgentID 会先命中 403，已补齐匹配的身份（提交待定位）；`TestInvalidHTTP01WebrootDoesNotAffectDeploy` 验证域名部署不受影响。构建级，仅编译未执行。
+- Done right: `TestNewDisablesInvalidHTTP01Webroot` 覆盖相对、非规范、缺失、普通文件、符号链接、组或其他用户可写的目录，均要求启动成功且请求返回 409。复审发现 `b1910b7` 的夹具漏填 AgentID 会先命中 403，已在 `cbb854b` 补齐匹配的身份；`TestInvalidHTTP01WebrootDoesNotAffectDeploy` 验证域名部署不受影响。构建级，仅编译未执行。
 - Seen 1× (2026-12-14).
 
 **HTTP-01 清理要只读逐级校验固定目录；present 不修改已存在目录权限；部署目录要拒绝符号链接。**
 - 2026-12-14 验收发现 `c4bb1a5` 的 `cleanupHTTP01Challenge` 只 Lstat 最终路径，固定两层目录若是指向同一 Webroot 其他目录的符号链接会被跟随；`ensureHTTP01Dir` 会把已存在目录改成 0755，且未拒绝他人可写目录。`b1910b7` 初次修正仅在发布时校验写权限，清理时仍缺此检查；`certificateDir` 只有词法检查，未拒绝 `cert_dir` 下的符号链接子目录。
-- 修复的 commit：`b1910b7`，清理写权限补查的提交待定位。
+- 修复的 commit：`b1910b7`，`cbb854b` 补查清理时的写权限。
 - Done right: 清理与发布共用目录权限检查，清理只读逐级检查（缺失成功、不创建、不 chmod），见 `TestHTTP01CleanupRefusesWritableDirectory`；present 只对自建目录设置 0755，已存在目录拒绝组/其他用户可写且保持原权限；`certificateDir` 在部署前 Lstat 并拒绝符号链接或非目录。`TestHTTP01CleanupRefusesSymlinkedWellKnown`、`TestHTTP01CleanupRefusesSymlinkedChallengeSubdir`、`TestHTTP01CleanupMissingDoesNotCreateDirectories`、`TestHTTP01PresentDoesNotChangeExistingDirModes`、`TestHTTP01PresentRefusesWritableExistingDir`、`TestCertificateDirRejectsSymlinkedRoot` 与 `TestDeployRefusesSymlinkedIPDirectory` 覆盖。构建级，仅编译未执行。
 - Seen 1× (2026-12-14).
 
@@ -201,31 +201,31 @@
 - Seen 1× (2026-12-14).
 
 **IP 绑定校验在证书缺失或类型不匹配时必须拒绝，下发前复核要同时对照绑定 ID、管理地址端口、IP 与当前版本。**
-- `979639c` 的 `validateIPDeployBinding` 对 nil/非 IP 直接返回 nil，且 `DeployCert` 最后复查传入 `latest.Certificates[certID]`；证书在复查前被删除时错误放行，2026-12-14 验收退回。
-- 修复的 commit：`0ecf8b2`，新增 `validateIPDeployTarget`/`validateIPDeployRequest`，缺失或类型不符一律报错，并在发放私钥前核对目标、地址端口、IP 与版本；发布版本前用 `validateIPIssueBinding` 复核原绑定与地址。
+- `0623cdb` 的 `validateIPDeployBinding` 对 nil/非 IP 直接返回 nil，且 `DeployCert` 最后复查传入 `latest.Certificates[certID]`；证书在复查前被删除时错误放行，2026-12-14 验收退回。
+- 修复的 commit：`d3f3b49`，新增 `validateIPDeployTarget`/`validateIPDeployRequest`，缺失或类型不符一律报错，并在发放私钥前核对目标、地址端口、IP 与版本；发布版本前用 `validateIPIssueBinding` 复核原绑定与地址。
 - Done right: `TestDeleteAgentDisablesIPCertificateAndBlocksBinding`、`TestCommitIssuedVersionResetsDeployStateForIP`（地址/目标/IP/删除四类拒绝）覆盖；构建级仅编译未执行。
 - Seen 1× (2026-12-14).
 
 **HTTP-01 solver 的错误与日志只用固定本地提示，绝不回显 Agent 响应正文、错误字段或底层传输文本；409 要同时提示配置与文件冲突。**
-- `979639c` 的 `http01_agent.go` 在 `Success=false` 时把 `out.Error` 脱敏后写入日志并返回，连接错误也把底层文本写入日志；2026-12-14 验收退回。
-- 修复的 commit：`0ecf8b2`，全部改为固定消息，移除 `out.Error` 与传输错误回显；409 文案要求排查 `http01_webroot` 未启用或文件冲突两者。
+- `0623cdb` 的 `http01_agent.go` 在 `Success=false` 时把 `out.Error` 脱敏后写入日志并返回，连接错误也把底层文本写入日志；2026-12-14 验收退回。
+- 修复的 commit：`d3f3b49`，全部改为固定消息，移除 `out.Error` 与传输错误回显；409 文案要求排查 `http01_webroot` 未启用或文件冲突两者。
 - Done right: `TestHTTP01SolverNeverEchoesAgentBody` 断言错误与证书日志都不含响应正文/token；`TestHTTP01SolverSkipsRequestsAfterTargetDeletion` 断言删除后零请求且日志注明无法清理。构建级仅编译未执行。
 - Seen 1× (2026-12-14).
 
 **把模板内联脚本迁到外部文件时，先检索并修正所有按模板源码断言脚本内容的测试。**
-- `979639c` 从 `certificate_new.html` 移走内联脚本后，`deploy_feedback_test.go` 的 `TestAgentPickerSubmitsEveryAgentInSelectedPanel` 仍在该模板里查找 `form.addEventListener('submit'`，测试必然失败；2026-12-14 验收退回。
-- 修复的 commit：`0ecf8b2`，该测试改为同时断言模板挂点（picker 容器、左右列表、`name="agents"`、方向按钮）和 `app.js` 的 submit 逻辑，并新增“模板不得含 inline script”断言。
+- `0623cdb` 从 `certificate_new.html` 移走内联脚本后，`deploy_feedback_test.go` 的 `TestAgentPickerSubmitsEveryAgentInSelectedPanel` 仍在该模板里查找 `form.addEventListener('submit'`，测试必然失败；2026-12-14 验收退回。
+- 修复的 commit：`d3f3b49`，该测试改为同时断言模板挂点（picker 容器、左右列表、`name="agents"`、方向按钮）和 `app.js` 的 submit 逻辑，并新增“模板不得含 inline script”断言。
 - Done right: 迁移前用 `grep` 按模板文件名与脚本关键字检索测试；迁移后用模板 + 外部脚本两段断言保持原强度。构建级仅编译未执行。
 - Seen 1× (2026-12-14).
 
 **已签发 IP 证书的编辑表单必须把公网 IP 与目标 Agent 显示为只读/禁用并说明理由；绑定 Agent 删除后不得自动选中其他 Agent，且要禁用该证书的签发与下发入口。**
-- `979639c` 的 IP 表单对已签发记录仍可改 IP/Agent，删除目标后下拉框会落到第一台现有 Agent，证书行也没有禁用签发/下发；2026-12-14 验收退回。
-- 修复的 commit：`0ecf8b2`，`ipCertificateForm` 增加 `Issued`/`MissingTarget`，模板只读 IP、禁用选择并补 hidden 字段、对已删除绑定显示专用提示；`certificateRowWithCA` 在目标缺失时禁用签发/下发并给出原因。
+- `0623cdb` 的 IP 表单对已签发记录仍可改 IP/Agent，删除目标后下拉框会落到第一台现有 Agent，证书行也没有禁用签发/下发；2026-12-14 验收退回。
+- 修复的 commit：`d3f3b49`，`ipCertificateForm` 增加 `Issued`/`MissingTarget`，模板只读 IP、禁用选择并补 hidden 字段、对已删除绑定显示专用提示；`certificateRowWithCA` 在目标缺失时禁用签发/下发并给出原因。
 - Done right: `TestIPIssuedEditFormLocksAddressAndTarget`、`TestIPMissingTargetFormAndRowDisableIssueDeploy` 断言只读、hidden、删除提示与禁用入口。构建级仅编译未执行。
 - Seen 1× (2026-12-14).
 
 **发布新版本时必须清空旧的下发状态；自动下发启动失败要落成失败状态和日志，不能只写普通日志。**
-- `979639c` 发布新版本时只重置 `Deploys` 而保留旧 `DeployStatus`（可能仍是成功），自动下发启动失败仅写 `issueLog`/`slog`；2026-12-14 验收退回。
-- 修复的 commit：`0ecf8b2`，提取 `commitIssuedVersion` 在 IP 发布时置 `DeployStatus=pending`，新增 `autoDeployIPAfterIssue`/`markIPAutoDeployFailed` 持久化失败状态与下发日志。复验发现该写入未检查事务错误且可能覆盖已开始的手工重试，同轮补查事务结果、跳过运行中和成功状态，提交待定位。
+- `0623cdb` 发布新版本时只重置 `Deploys` 而保留旧 `DeployStatus`（可能仍是成功），自动下发启动失败仅写 `issueLog`/`slog`；2026-12-14 验收退回。
+- 修复的 commit：`d3f3b49`，提取 `commitIssuedVersion` 在 IP 发布时置 `DeployStatus=pending`，新增 `autoDeployIPAfterIssue`/`markIPAutoDeployFailed` 持久化失败状态与下发日志。复验发现该写入未检查事务错误且可能覆盖已开始的手工重试，`2505438` 补查事务结果并跳过运行中和成功状态。
 - Done right: `TestCommitIssuedVersionResetsDeployStateForIP`、`TestMarkIPAutoDeployFailedPersistsStateAndLog`、`TestAutoDeployIPAfterIssueRecordsStartFailure`、`TestIPDeployStartFailureDoesNotOverwriteRetry` 覆盖；构建级仅编译未执行。
 - Seen 1× (2026-12-14).

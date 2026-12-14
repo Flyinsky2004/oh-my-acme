@@ -5,6 +5,7 @@
     <h1>{{if .Edit}}编辑证书{{else}}新建证书{{end}}</h1>
     <p class="page-description">配置根域名、签发机构与需要接收证书的 Agent。</p>
   </div>
+  {{if not .Edit}}<a class="button button-secondary" href="/certificates/new?kind=ip">改为申请 IP 证书</a>{{end}}
 </header>
 {{if .Edit}}
 <form class="glass-panel section-stack" method="post" action="/certificates/{{.ID}}">
@@ -71,44 +72,4 @@
   </div>
   <div class="form-actions"><a class="button button-secondary" href="/certificates">{{template "icon-cancel"}}取消</a><button type="submit">{{template "icon-save"}}{{if .Edit}}保存修改{{else}}保存证书{{end}}</button></div>
 </form>
-<script>
-(function () {
-  var picker = document.getElementById('agent-picker');
-  if (!picker) return;
-  var form = picker.closest('form');
-  var left = document.getElementById('agents-available');
-  var right = document.getElementById('agents-selected');
-  var rightBtn = picker.querySelector('[data-dir="right"]');
-  var leftBtn = picker.querySelector('[data-dir="left"]');
-
-  function updateButtons() {
-    rightBtn.disabled = left.selectedOptions.length === 0;
-    leftBtn.disabled = right.selectedOptions.length === 0;
-  }
-
-  picker.addEventListener('click', function (e) {
-    var btn = e.target.closest('.dual-move');
-    if (!btn) return;
-    var toRight = btn.dataset.dir === 'right';
-    var src = toRight ? left : right;
-    var dst = toRight ? right : left;
-    var opts = Array.prototype.slice.call(src.selectedOptions);
-    if (opts.length === 0) return;
-    opts.forEach(function (o) {
-      o.selected = toRight; // only the right panel is submitted via name="agents"
-      dst.appendChild(o);
-    });
-    updateButtons();
-  });
-
-  left.addEventListener('change', updateButtons);
-  right.addEventListener('change', updateButtons);
-  form.addEventListener('submit', function () {
-    Array.prototype.forEach.call(right.options, function (option) {
-      option.selected = true;
-    });
-  });
-  updateButtons();
-})();
-</script>
 {{end}}

@@ -231,4 +231,103 @@
       detail.headers["X-CSRF-Token"] = meta.content;
     }
   });
+
+  // Domain certificate form: dual-list Agent picker. Moved out of the template
+  // so pages never need inline script.
+  function initializeAgentPicker(picker) {
+    if (!picker || picker.dataset.pickerReady === "true") {
+      return;
+    }
+    const form = picker.closest("form");
+    const left = picker.querySelector("#agents-available");
+    const right = picker.querySelector("#agents-selected");
+    const rightBtn = picker.querySelector('[data-dir="right"]');
+    const leftBtn = picker.querySelector('[data-dir="left"]');
+    if (!form || !left || !right || !rightBtn || !leftBtn) {
+      return;
+    }
+    picker.dataset.pickerReady = "true";
+
+    function updateButtons() {
+      rightBtn.disabled = left.selectedOptions.length === 0;
+      leftBtn.disabled = right.selectedOptions.length === 0;
+    }
+
+    picker.addEventListener("click", (event) => {
+      const button = event.target.closest(".dual-move");
+      if (!button) {
+        return;
+      }
+      const toRight = button.dataset.dir === "right";
+      const source = toRight ? left : right;
+      const destination = toRight ? right : left;
+      const options = Array.prototype.slice.call(source.selectedOptions);
+      if (options.length === 0) {
+        return;
+      }
+      options.forEach((option) => {
+        // Only the right panel is submitted (name="agents").
+        option.selected = toRight;
+        destination.appendChild(option);
+      });
+      updateButtons();
+    });
+
+    left.addEventListener("change", updateButtons);
+    right.addEventListener("change", updateButtons);
+    form.addEventListener("submit", () => {
+      Array.prototype.forEach.call(right.options, (option) => {
+        option.selected = true;
+      });
+    });
+    updateButtons();
+  }
+
+  function initializeAgentPickers(root) {
+    const scope = root && typeof root.querySelectorAll === "function" ? root : document;
+    if (typeof scope.querySelectorAll !== "function") {
+      return;
+    }
+    scope.querySelectorAll("#agent-picker").forEach(initializeAgentPicker);
+  }
+
+  // IP certificate form: switching the single Agent brings its registered
+  // address into the editable IP field. Editing an existing record never
+  // overwrites the stored address.
+  document.addEventListener("change", (event) => {
+    const select = event.target;
+    if (!select || typeof select.matches !== "function" || !select.matches("[data-ip-agent]")) {
+      return;
+    }
+    const form = select.closest("[data-ip-form]");
+    if (!form || form.dataset.ipEdit === "true") {
+      return;
+    }
+    const input = form.querySelector("[data-ip-input]");
+    const option = select.selectedOptions && select.selectedOptions[0];
+    if (!input || !option) {
+      return;
+    }
+    const address = option.getAttribute("data-address") || "";
+    if (address) {
+      input.value = address;
+    }
+  });
+
+  // Certificate log pages: keep the newest line visible after loads/swaps.
+  function scrollCertificateLog() {
+    const log = document.getElementById("certificate-log");
+    if (log) {
+      log.scrollTop = log.scrollHeight;
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    initializeAgentPickers(document);
+    scrollCertificateLog();
+  });
+  document.addEventListener("htmx:afterSwap", () => {
+    initializeAgentPickers(document);
+    scrollCertificateLog();
+  });
 })();

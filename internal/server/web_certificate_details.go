@@ -1,6 +1,10 @@
 package server
 
-import "github.com/Flyinsky2004/oh-my-acme/internal/domain"
+import (
+	"fmt"
+
+	"github.com/Flyinsky2004/oh-my-acme/internal/domain"
+)
 
 // certificateRowWithCA completes the certificate row view model with the
 // configured ACME CA name. The state snapshot is read once by the caller, so
@@ -8,6 +12,24 @@ import "github.com/Flyinsky2004/oh-my-acme/internal/domain"
 func certificateRowWithCA(st domain.State, cert *domain.Certificate) certificateRow {
 	row := makeCertificateRow(cert)
 	row.ACMEName = certificateCAName(st, cert)
+	if cert.Kind == domain.CertificateKindIP {
+		// The confirmation shows the address, the single bound Agent and the
+		// automatic deployment. There is no wildcard SAN to display.
+		target := ""
+		if len(cert.TargetAgents) == 1 {
+			id := cert.TargetAgents[0]
+			target = id
+			if agent := st.Agents[id]; agent != nil && agent.Name != "" {
+				target = agent.Name
+			}
+		}
+		if target == "" {
+			target = "未绑定"
+		}
+		row.IssueConfirm = fmt.Sprintf(
+			"警告：是否要对 IP 证书「%s」执行「签发证书」操作？唯一目标 Agent：%s；签发成功后会自动下发到该 Agent。",
+			cert.RootDomain, target)
+	}
 	return row
 }
 

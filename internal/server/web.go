@@ -238,6 +238,18 @@ func (w *Web) page(rw http.ResponseWriter, r *http.Request, title, path, fragmen
 			}
 			csrf = d.CSRF
 		}
+	case ipCertificateForm:
+		if d.CSRF == "" {
+			d.CSRF = w.csrfForRequest(r)
+		}
+		data, csrf = d, d.CSRF
+	case *ipCertificateForm:
+		if d != nil {
+			if d.CSRF == "" {
+				d.CSRF = w.csrfForRequest(r)
+			}
+			csrf = d.CSRF
+		}
 	}
 	if csrf == "" {
 		csrf = w.csrfForRequest(r)
@@ -493,7 +505,14 @@ func (w *Web) handleCertificates(rw http.ResponseWriter, r *http.Request) {
 }
 
 func (w *Web) handleCertificateNew(rw http.ResponseWriter, r *http.Request) {
-	w.page(rw, r, "新建证书", "/certificates", "certnew", w.certificateForm(w.srv.st.State(), nil))
+	st := w.srv.st.State()
+	if r.URL.Query().Get("kind") == domain.CertificateKindIP {
+		// GET only pre-fills: the query never creates or mutates state.
+		w.page(rw, r, "新建 IP 证书", "/certificates", "certipnew",
+			w.ipCertificateForm(st, nil, r.URL.Query().Get("agent_id")))
+		return
+	}
+	w.page(rw, r, "新建证书", "/certificates", "certnew", w.certificateForm(st, nil))
 }
 
 func (w *Web) handleCertificateEdit(rw http.ResponseWriter, r *http.Request) {
@@ -501,6 +520,11 @@ func (w *Web) handleCertificateEdit(rw http.ResponseWriter, r *http.Request) {
 	cert := w.srv.st.State().Certificates[id]
 	if cert == nil {
 		writeJSONErr(rw, http.StatusNotFound, "certificate not found")
+		return
+	}
+	if cert.Kind == domain.CertificateKindIP {
+		w.page(rw, r, "编辑 IP 证书", "/certificates", "certipnew",
+			w.ipCertificateForm(w.srv.st.State(), cert, ""))
 		return
 	}
 	w.page(rw, r, "编辑证书", "/certificates", "certnew", w.certificateForm(w.srv.st.State(), cert))
@@ -511,9 +535,21 @@ func (w *Web) handleCertificateUpdate(rw http.ResponseWriter, r *http.Request) {
 		writeJSONErr(rw, http.StatusBadRequest, err.Error())
 		return
 	}
+	id := r.PathValue("id")
 	enabled := r.PostForm.Get("enabled") == "on"
-	err := w.srv.UpdateCertificate(r.PathValue("id"), r.PostForm.Get("root"), r.PostForm.Get("credential_id"),
-		r.PostForm.Get("acme_id"), domain.KeyType(r.PostForm.Get("key_type")), enabled, r.PostForm["agents"])
+	keyType := domain.KeyType(r.PostForm.Get("key_type"))
+	var err error
+	if cert := w.srv.st.State().Certificates[id]; cert != nil && cert.Kind == domain.CertificateKindIP {
+		if len(r.PostForm["agent_id"]) > 1 {
+			writeJSONErr(rw, http.StatusBadRequest, errIPAgentRequired.Error())
+			return
+		}
+		err = w.srv.UpdateIPCertificate(id, r.PostForm.Get("ip"), r.PostForm.Get("agent_id"),
+			r.PostForm.Get("acme_id"), keyType, enabled)
+	} else {
+		err = w.srv.UpdateCertificate(id, r.PostForm.Get("root"), r.PostForm.Get("credential_id"),
+			r.PostForm.Get("acme_id"), keyType, enabled, r.PostForm["agents"])
+	}
 	if err != nil {
 		if errors.Is(err, errNotFound) {
 			writeJSONErr(rw, http.StatusNotFound, "certificate not found")
@@ -539,6 +575,23 @@ func (w *Web) handleCertificateDelete(rw http.ResponseWriter, r *http.Request) {
 
 func (w *Web) handleCertificateCreate(rw http.ResponseWriter, r *http.Request) {
 	r.ParseForm()
+	if r.PostForm.Get("kind") == domain.CertificateKindIP {
+		// The IP form has one single-select Agent. Reject a crafted
+		// multi-selection instead of silently using the first value.
+		if len(r.PostForm["agent_id"]) > 1 {
+			writeJSONErr(rw, http.StatusBadRequest, errIPAgentRequired.Error())
+			return
+		}
+		if _, err := w.srv.CreateIPCertificate(
+			r.PostForm.Get("ip"), r.PostForm.Get("agent_id"),
+			r.PostForm.Get("acme_id"), domain.KeyType(r.PostForm.Get("key_type")),
+		); err != nil {
+			writeJSONErr(rw, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.redirect(rw, r, "/certificates")
+		return
+	}
 	agents := r.PostForm["agents"]
 	if _, err := w.srv.CreateCertificate(
 		r.PostForm.Get("root"), r.PostForm.Get("credential_id"), r.PostForm.Get("acme_id"),
@@ -995,6 +1048,11 @@ func (w *Web) agentCertificateOptions() []agentCertificateOption {
 		if cert == nil {
 			continue
 		}
+		// IP certificates bind exactly one Agent at creation time; a token
+		// must never add another target or rewrite the binding.
+		if cert.Kind == domain.CertificateKindIP {
+			continue
+		}
 		options = append(options, agentCertificateOption{ID: cert.ID, RootDomain: cert.RootDomain})
 	}
 	sort.SliceStable(options, func(i, j int) bool {
@@ -1247,6 +1305,8 @@ func newID() (string, error) { return store.NewID() }
 type certificateRow struct {
 	ID                   string
 	RootDomain           string
+	IsIP                 bool
+	IssueConfirm         string
 	IssueStatus          string
 	IssueStatusLabel     string
 	IssuedAt             string
@@ -1333,6 +1393,92 @@ func (w *Web) certificateForm(st domain.State, cert *domain.Certificate) certifi
 	return form
 }
 
+// ipCertificateForm holds the IP certificate form. It is kept separate from
+// the domain form so each entry submits only its own fields. Agents carry
+// their registered address in data-address so the client script can pre-fill
+// the editable IP field when the user picks an Agent.
+type ipCertificateForm struct {
+	Edit     bool
+	ID       string
+	IP       string
+	AgentID  string
+	ACMEID   string
+	KeyType  string
+	Enabled  bool
+	CSRF     string
+	Agents   []agentView
+	CAs      []caView
+	NoAgents bool
+	NoCAs    bool
+}
+
+// ipEligibleCAs lists CAs that may issue IP certificates: enabled entries
+// whose full directory URL is the Let's Encrypt production or staging URL.
+func ipEligibleCAs(st domain.State) []caView {
+	cas := make([]caView, 0, len(st.CAs))
+	for _, c := range st.CAs {
+		if c == nil || !c.Enabled {
+			continue
+		}
+		if c.DirectoryURL != caLetsEncryptProd && c.DirectoryURL != caLetsEncryptTest {
+			continue
+		}
+		name := c.Name
+		if name == "" {
+			name = c.ID
+		}
+		cas = append(cas, caView{ID: c.ID, Name: name, Default: c.ID == st.Config.DefaultACMEID})
+	}
+	sort.SliceStable(cas, func(i, j int) bool {
+		if cas[i].Name != cas[j].Name {
+			return cas[i].Name < cas[j].Name
+		}
+		return cas[i].ID < cas[j].ID
+	})
+	return cas
+}
+
+// ipCertificateForm builds the new/edit IP form. For a new form, presetAgentID
+// (from /certificates/new?kind=ip&agent_id=...) selects and pre-fills that
+// Agent's registered address; nothing is persisted.
+func (w *Web) ipCertificateForm(st domain.State, cert *domain.Certificate, presetAgentID string) ipCertificateForm {
+	form := ipCertificateForm{
+		Agents: []agentView{},
+		CAs:    ipEligibleCAs(st),
+	}
+	for _, a := range st.Agents {
+		if a == nil {
+			continue
+		}
+		form.Agents = append(form.Agents, agentView{ID: a.ID, Name: a.Name, Address: a.Address})
+	}
+	sort.SliceStable(form.Agents, func(i, j int) bool {
+		if form.Agents[i].Name != form.Agents[j].Name {
+			return form.Agents[i].Name < form.Agents[j].Name
+		}
+		return form.Agents[i].ID < form.Agents[j].ID
+	})
+	form.NoAgents = len(form.Agents) == 0
+	form.NoCAs = len(form.CAs) == 0
+	if cert != nil {
+		form.Edit = true
+		form.ID = cert.ID
+		form.IP = cert.RootDomain
+		form.ACMEID = cert.ACMEID
+		form.KeyType = string(cert.KeyType)
+		form.Enabled = cert.Enabled
+		if len(cert.TargetAgents) == 1 {
+			form.AgentID = cert.TargetAgents[0]
+		}
+		return form
+	}
+	if agent := st.Agents[presetAgentID]; agent != nil {
+		form.AgentID = agent.ID
+		form.IP = agent.Address
+	}
+	return form
+}
+
 func makeCertificateRow(cert *domain.Certificate) certificateRow {
 	label := map[domain.OperationStatus]string{
 		domain.StatusPending: "待签发", domain.StatusRunning: "签发中",
@@ -1375,7 +1521,9 @@ func makeCertificateRow(cert *domain.Certificate) certificateRow {
 	}
 	return certificateRow{
 		ID: cert.ID, RootDomain: cert.RootDomain,
-		IssueStatus: string(cert.IssueStatus), IssueStatusLabel: label,
+		IsIP:         cert.Kind == domain.CertificateKindIP,
+		IssueConfirm: fmt.Sprintf("警告：是否要对「%s」执行「签发证书」操作？", cert.RootDomain),
+		IssueStatus:  string(cert.IssueStatus), IssueStatusLabel: label,
 		IssuedAt: issuedAt, ExpiresAt: expiresAt, KeyType: string(cert.KeyType),
 		LastError: cert.LastError, DeployError: certificateDeployError(cert),
 		Issuing: issuing, Deploying: deploying, Running: issuing || deploying, CanDeploy: canDeploy,

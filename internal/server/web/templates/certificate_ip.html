@@ -1,0 +1,60 @@
+{{define "certipnew"}}
+<header class="page-header">
+  <div>
+    <p class="page-eyebrow">证书生命周期</p>
+    <h1>{{if .Edit}}编辑 IP 证书{{else}}新建 IP 证书{{end}}</h1>
+    <p class="page-description">为单台 Agent 申请公网 IP 证书：由该 Agent 完成 HTTP-01 验证，签发成功后自动下发。</p>
+  </div>
+  {{if not .Edit}}<a class="button button-secondary" href="/certificates/new">{{template "icon-back"}}改为域名证书</a>{{end}}
+</header>
+
+{{if .NoCAs}}<div class="glass-panel" role="alert"><p class="err">没有可用于 IP 证书的 CA。请先在设置中启用 Let's Encrypt 生产或 staging 目录（按完整 Directory URL 匹配）后重试。</p></div>{{end}}
+{{if .NoAgents}}<div class="glass-panel" role="alert"><p class="err">还没有已注册 Agent。请先在 <a href="/agents">Agent 页面</a> 生成安装命令并完成注册，然后返回这里申请 IP 证书。</p></div>{{end}}
+
+{{if .Edit}}
+<form class="glass-panel section-stack" method="post" action="/certificates/{{.ID}}" data-ip-form data-ip-edit="true">
+{{else}}
+<form class="glass-panel section-stack" method="post" action="/certificates" data-ip-form>
+{{end}}
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  {{if not .Edit}}<input type="hidden" name="kind" value="ip">{{end}}
+  <div class="field-grid">
+    <div class="field field-full">
+      <label class="field-label" for="ip-agent">Agent（唯一目标）</label>
+      <select id="ip-agent" name="agent_id" data-ip-agent aria-describedby="ip-agent-hint" required>
+        <option value="" disabled {{if not .AgentID}}selected{{end}}>请选择 Agent</option>
+        {{range .Agents}}<option value="{{.ID}}" data-address="{{.Address}}" {{if eq $.AgentID .ID}}selected{{end}}>{{.Name}} ({{.Address}})</option>{{end}}
+      </select>
+      <span class="hint" id="ip-agent-hint">IP 证书只绑定这一台 Agent。该 Agent 需要启用 http01_webroot，并由 Nginx 在 TCP 80 端口提供验证文件。</span>
+    </div>
+    <div class="field field-full">
+      <label class="field-label" for="ip-address">公网 IP</label>
+      <input id="ip-address" name="ip" value="{{.IP}}" placeholder="公网 IPv4 或 IPv6 地址" data-ip-input aria-describedby="ip-address-hint" required autocomplete="off">
+      <span class="hint" id="ip-address-hint">默认带入 Agent 的注册来源地址，可手动修改。只接受规范的公网单播地址；实际公网可达性由 CA 验证，Server 不按此地址发起管理请求。</span>
+    </div>
+    <div class="field">
+      <label class="field-label" for="ip-acme-id">ACME CA</label>
+      <select id="ip-acme-id" name="acme_id" aria-describedby="ip-acme-hint">
+        {{range .CAs}}<option value="{{.ID}}" {{if eq $.ACMEID .ID}}selected{{else if and (not $.Edit) .Default}}selected{{end}}>{{.Name}}</option>{{end}}
+      </select>
+      <span class="hint" id="ip-acme-hint">仅支持 Let's Encrypt 生产或 staging 目录，使用短期（约 160 小时）证书配置。</span>
+    </div>
+    <div class="field">
+      <label class="field-label" for="ip-key-type">私钥算法</label>
+      <select id="ip-key-type" name="key_type" aria-describedby="ip-key-type-hint">
+        <option value="" {{if eq .KeyType ""}}selected{{end}}>使用服务器默认值</option>
+        <option value="ec-256" {{if eq .KeyType "ec-256"}}selected{{end}}>EC-256（P-256）</option>
+        <option value="ec-384" {{if eq .KeyType "ec-384"}}selected{{end}}>EC-384（P-384）</option>
+        <option value="rsa-2048" {{if eq .KeyType "rsa-2048"}}selected{{end}}>RSA-2048</option>
+        <option value="rsa-4096" {{if eq .KeyType "rsa-4096"}}selected{{end}}>RSA-4096</option>
+      </select>
+      <span class="hint" id="ip-key-type-hint">留空使用服务器当前默认算法；续期沿用该算法。</span>
+    </div>
+    {{if .Edit}}
+    <label class="checkbox-field field-full" for="ip-enabled"><input id="ip-enabled" type="checkbox" name="enabled" {{if .Enabled}}checked{{end}}><span>启用此证书（自动续期）</span></label>
+    {{end}}
+  </div>
+  <p class="hint">短期证书到期前会自动续期，并复用同一台 Agent 完成验证和下发。staging 目录签发的证书不受浏览器信任，仅用于预发布验证。</p>
+  <div class="form-actions"><a class="button button-secondary" href="/certificates">{{template "icon-cancel"}}取消</a><button type="submit">{{template "icon-save"}}{{if .Edit}}保存修改{{else}}保存证书{{end}}</button></div>
+</form>
+{{end}}

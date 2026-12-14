@@ -44,7 +44,7 @@ func formatTelegramCertificate(cert *domain.Certificate) string {
 		issued = cert.Current.IssuedAt.Format("2006-01-02 15:04")
 		expires = cert.Current.ExpiresAt.Format("2006-01-02 15:04")
 	}
-	text := fmt.Sprintf("证书：%s\n状态：%s\n密钥类型：%s\n签发时间：%s\n到期时间：%s\n目标 Agent：%d", cert.RootDomain, telegramStatusLabel(cert.IssueStatus), cert.KeyType, issued, expires, len(cert.TargetAgents))
+	text := fmt.Sprintf("证书：%s\n类型：%s\n状态：%s\n密钥类型：%s\n签发时间：%s\n到期时间：%s\n目标 Agent：%d", cert.RootDomain, telegramCertificateKindLabel(cert), telegramStatusLabel(cert.IssueStatus), cert.KeyType, issued, expires, len(cert.TargetAgents))
 	if cert.LastError != "" {
 		text += "\n最近错误：" + cert.LastError
 	}
@@ -151,6 +151,13 @@ func telegramStatusLabel(status domain.OperationStatus) string {
 	default:
 		return string(status)
 	}
+}
+
+func telegramCertificateKindLabel(cert *domain.Certificate) string {
+	if cert != nil && cert.Kind == domain.CertificateKindIP {
+		return "IP 证书（短期）"
+	}
+	return "域名证书"
 }
 
 func telegramAgentStatusLabel(status domain.AgentStatus) string {

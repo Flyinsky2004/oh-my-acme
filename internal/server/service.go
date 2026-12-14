@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 
@@ -77,6 +78,9 @@ func (s *Server) UpdateCertificate(id, root, credID, caID string, keyType domain
 		if cert == nil {
 			return errNotFound
 		}
+		if cert.Kind == domain.CertificateKindIP {
+			return errIPKindMismatch
+		}
 		if cert.IssueStatus == domain.StatusRunning {
 			return errors.New("certificate is currently issuing, cannot edit")
 		}
@@ -139,6 +143,7 @@ type issuePlan struct {
 	TaskID       string
 	TaskType     string
 	CertID       string
+	Kind         string
 	RootDomain   string
 	SAN          []string
 	Credential   domain.CloudflareCredential
@@ -147,6 +152,10 @@ type issuePlan struct {
 	AccountEmail string
 	KeyType      domain.KeyType
 	DNSSleepSecs int
+	// IPAddress and HTTP01Agent are set only for Kind == CertificateKindIP.
+	// HTTP01Agent is the claim-time snapshot of the single bound Agent.
+	IPAddress   string
+	HTTP01Agent domain.Agent
 }
 
 // StartIssue atomically reserves an issue/renew task and runs it in the Server
@@ -165,14 +174,33 @@ func (s *Server) StartIssue(certID, taskType string) (*domain.Task, bool, error)
 		return task, false, err
 	}
 	s.issueLog(certID, "开始%s证书", map[bool]string{true: "自动续期", false: "签发"}[taskType == taskTypeRenew])
-	s.issueLog(certID, "根域名: %s", plan.RootDomain)
-	s.issueLog(certID, "SAN: %s", strings.Join(plan.SAN, ", "))
+	if plan.Kind == domain.CertificateKindIP {
+		s.issueLog(certID, "证书类型: IP 证书（短期，约 160 小时）")
+		s.issueLog(certID, "公网 IP: %s", plan.RootDomain)
+		s.issueLog(certID, "唯一目标 Agent: %s", plan.HTTP01Agent.ID)
+	} else {
+		s.issueLog(certID, "根域名: %s", plan.RootDomain)
+		s.issueLog(certID, "SAN: %s", strings.Join(plan.SAN, ", "))
+	}
 	s.issueLog(certID, "ACME CA: %s", plan.DirectoryURL)
 	s.Go(func(parent context.Context) {
 		ctx, cancel := context.WithTimeout(parent, 25*time.Minute)
 		defer cancel()
 		if err := s.runIssue(ctx, plan); err != nil {
 			s.finishIssueFailure(plan, err)
+			return
+		}
+		if plan.Kind == domain.CertificateKindIP {
+			// Every successful IP issuance (manual or renewal) is deployed
+			// automatically to the single bound Agent. A failure to start the
+			// deploy is recorded and never reported as success.
+			started, err := s.StartDeploy(plan.CertID)
+			if err != nil {
+				s.issueLog(plan.CertID, "IP 证书签发成功，但自动下发未能开始: %s", err)
+				s.log.Error("auto-deploy after IP issue failed", "cert_id", plan.CertID, "err", err)
+			} else if !started {
+				s.issueLog(plan.CertID, "IP 证书签发成功；已有下发任务正在运行，未重复启动")
+			}
 			return
 		}
 		if plan.TaskType == taskTypeRenew {
@@ -212,13 +240,27 @@ func (s *Server) claimIssue(certID, taskType string) (issuePlan, *domain.Task, b
 		if cert.DeployStatus == domain.StatusRunning {
 			return errCertDeploying
 		}
-		ca := st.CAs[cert.ACMEID]
-		cred := st.Credentials[cert.CredentialID]
-		if ca == nil || !ca.Enabled {
-			return fmt.Errorf("acme ca not enabled")
-		}
-		if cred == nil || !cred.Enabled {
-			return fmt.Errorf("cloudflare credential not enabled")
+		var credential domain.CloudflareCredential
+		var ipTarget *domain.Agent
+		if cert.Kind == domain.CertificateKindIP {
+			// IP issuance needs no Cloudflare credential. Validate every
+			// invariant before reserving the task, then snapshot the single
+			// bound Agent for the HTTP-01 calls.
+			target, err := validateIPCertificateForIssue(st, cert)
+			if err != nil {
+				return err
+			}
+			ipTarget = target
+		} else {
+			ca := st.CAs[cert.ACMEID]
+			cred := st.Credentials[cert.CredentialID]
+			if ca == nil || !ca.Enabled {
+				return fmt.Errorf("acme ca not enabled")
+			}
+			if cred == nil || !cred.Enabled {
+				return fmt.Errorf("cloudflare credential not enabled")
+			}
+			credential = *cred
 		}
 		now := time.Now()
 		task := &domain.Task{
@@ -230,10 +272,14 @@ func (s *Server) claimIssue(certID, taskType string) (issuePlan, *domain.Task, b
 		cert.LastError = ""
 		plan = issuePlan{
 			TaskID: taskID, TaskType: taskType, CertID: certID,
-			RootDomain: cert.RootDomain, SAN: append([]string(nil), cert.SanDomains...),
-			Credential: *cred, ACMEID: cert.ACMEID, DirectoryURL: ca.DirectoryURL,
+			Kind: cert.Kind, RootDomain: cert.RootDomain, SAN: append([]string(nil), cert.SanDomains...),
+			Credential: credential, ACMEID: cert.ACMEID, DirectoryURL: st.CAs[cert.ACMEID].DirectoryURL,
 			AccountEmail: st.Config.ACMEAccountEmail, KeyType: cert.KeyType,
 			DNSSleepSecs: st.Config.DNSSleepSeconds,
+		}
+		if ipTarget != nil {
+			plan.IPAddress = cert.RootDomain
+			plan.HTTP01Agent = *ipTarget
 		}
 		copy := *task
 		result = &copy
@@ -248,7 +294,7 @@ func (s *Server) runIssue(ctx context.Context, plan issuePlan) error {
 	if err != nil {
 		return err
 	}
-	res, _, err := issuer.Issue(ctx, acme.IssueOptions{
+	opts := acme.IssueOptions{
 		CertID: plan.CertID, RootDomain: plan.RootDomain, SAN: plan.SAN,
 		Credential: plan.Credential, DirectoryURL: plan.DirectoryURL,
 		AccountEmail: plan.AccountEmail, KeyType: plan.KeyType,
@@ -256,7 +302,12 @@ func (s *Server) runIssue(ctx context.Context, plan issuePlan) error {
 		Logf: func(format string, args ...any) {
 			s.issueLog(plan.CertID, format, args...)
 		},
-	})
+	}
+	if plan.Kind == domain.CertificateKindIP {
+		opts.IPAddress = plan.IPAddress
+		opts.HTTP01 = &agentHTTP01Solver{srv: s, certID: plan.CertID, agent: plan.HTTP01Agent}
+	}
+	res, _, err := issuer.Issue(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("issue %s: %w", plan.RootDomain, err)
 	}
@@ -274,7 +325,18 @@ func (s *Server) runIssue(ctx context.Context, plan issuePlan) error {
 	err = s.st.WithState(true, func(st *domain.State) error {
 		cert := st.Certificates[plan.CertID]
 		if cert == nil {
+			if plan.Kind == domain.CertificateKindIP {
+				return errIPTargetChanged
+			}
 			return errNotFound
+		}
+		if plan.Kind == domain.CertificateKindIP {
+			// Re-check the binding inside the publish transaction: an Agent
+			// deletion or concurrent edit during issuance must never leave a
+			// version bound to a different target.
+			if err := validateIPDeployBinding(*st, cert, plan.HTTP01Agent.ID); err != nil {
+				return fmt.Errorf("%w: %v", errIPTargetChanged, err)
+			}
 		}
 		if cert.Current != nil {
 			oldID = cert.Current.ID
@@ -291,6 +353,10 @@ func (s *Server) runIssue(ctx context.Context, plan issuePlan) error {
 		return nil
 	})
 	if err != nil {
+		if plan.Kind == domain.CertificateKindIP && errors.Is(err, errIPTargetChanged) {
+			// Do not leave the unbound private key on disk.
+			_ = s.st.RemoveCertVersion(plan.CertID, versionID)
+		}
 		return err
 	}
 	if oldID != "" && oldID != versionID {
@@ -408,6 +474,15 @@ func (s *Server) startDeploy(certID string, selected []string) (bool, error) {
 		if len(cert.TargetAgents) == 0 {
 			return errNoTargetAgents
 		}
+		if cert.Kind == domain.CertificateKindIP {
+			// The single bound Agent is the only legal deploy target.
+			if len(cert.TargetAgents) != 1 {
+				return errIPDeployTarget
+			}
+			if err := validateIPDeployBinding(*st, cert, cert.TargetAgents[0]); err != nil {
+				return err
+			}
+		}
 		if cert.DeployStatus == domain.StatusRunning {
 			return nil
 		}
@@ -433,6 +508,11 @@ func (s *Server) startDeploy(certID string, selected []string) (bool, error) {
 					agents = append(agents, id)
 					seen[id] = true
 				}
+			}
+		}
+		if cert.Kind == domain.CertificateKindIP {
+			if len(agents) != 1 || agents[0] != cert.TargetAgents[0] {
+				return errIPDeployTarget
 			}
 		}
 		if cert.Deploys == nil {
@@ -481,10 +561,25 @@ func (s *Server) DeployCert(ctx context.Context, certID, agentID string) error {
 		s.recordDeploy(certID, agentID, false, "", "", err.Error(), err.Error())
 		return err
 	}
+	if cert.Kind == domain.CertificateKindIP {
+		if err := validateIPDeployBinding(st, cert, agentID); err != nil {
+			s.recordDeploy(certID, agentID, false, cert.Current.ID, "", err.Error(), err.Error())
+			return err
+		}
+	}
 	req, err := buildDeployRequest(s.st, cert)
 	if err != nil {
 		s.recordDeploy(certID, agentID, false, cert.Current.ID, "", err.Error(), err.Error())
 		return err
+	}
+	if cert.Kind == domain.CertificateKindIP {
+		// Final check against the latest state, immediately before the private
+		// key leaves the Server.
+		latest := s.st.State()
+		if err := validateIPDeployBinding(latest, latest.Certificates[certID], agentID); err != nil {
+			s.recordDeploy(certID, agentID, false, cert.Current.ID, "", err.Error(), err.Error())
+			return err
+		}
 	}
 	resp, err := s.pushCert(ctx, agent, req)
 	if err != nil {
@@ -517,6 +612,14 @@ func (s *Server) DeployAll(ctx context.Context, certID string) error {
 	cert := st.Certificates[certID]
 	if cert == nil {
 		return errNotFound
+	}
+	if cert.Kind == domain.CertificateKindIP {
+		if len(cert.TargetAgents) != 1 {
+			return errIPDeployTarget
+		}
+		if err := validateIPDeployBinding(st, cert, cert.TargetAgents[0]); err != nil {
+			return err
+		}
 	}
 	agents := append([]string(nil), cert.TargetAgents...)
 	return s.deployAgents(ctx, certID, agents)
@@ -624,6 +727,14 @@ func (s *Server) recordDeploy(certID, agentID string, success bool, versionID, n
 		c := st.Certificates[certID]
 		if c == nil {
 			return nil
+		}
+		if c.Kind == domain.CertificateKindIP {
+			// Never recreate a deploy record for an Agent that is no longer the
+			// single bound target or has been deleted. A late async result must
+			// not revive the deleted target.
+			if len(c.TargetAgents) != 1 || c.TargetAgents[0] != agentID || st.Agents[agentID] == nil {
+				return nil
+			}
 		}
 		if c.Deploys == nil {
 			c.Deploys = map[string]*domain.AgentDeployState{}
@@ -821,6 +932,11 @@ func normalizeDomain(d string) string {
 
 func validDomain(d string) bool {
 	if len(d) == 0 || len(d) > 253 || strings.HasPrefix(d, "*.") {
+		return false
+	}
+	// A bare IP literal is never a domain certificate. netip rejects the IPv4
+	// forms validDomain's character rules would otherwise accept.
+	if _, err := netip.ParseAddr(d); err == nil {
 		return false
 	}
 	for _, part := range strings.Split(d, ".") {

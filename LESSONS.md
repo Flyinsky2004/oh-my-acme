@@ -193,3 +193,9 @@
 - 修复的 commit：`b1910b7`。
 - Done right: 自检先 `install -d` 建两级目录并用唯一临时文件名，只删除自己创建的文件；版本示例写成 `vX.Y.Z` 并注明替换；公网地址只填证书表单，Agent 管理地址保持不变；443 示例使用 `default_server` 并说明无 SNI 选择逻辑与唯一性/冲突；补充 160 小时、staging 不受信任与生产环境注意；特性列表同步更新。
 - Seen 1× (2026-12-14).
+
+**为 Go 模板的 URL 查询串断言时，以实际渲染输出为准，不要假设 `&` 会被转义成 `&amp;`。**
+- 2026-12-14 IP 证书 Server/Web 任务的离线用例把 agents.html 链接断言写成 `kind=ip&amp;agent_id=a1`；用临时渲染程序核对发现 html/template 实际输出为 `kind=ip&agent_id=a1`，若执行测试会误报。无项目 issue。
+- 修复的 commit：无（交付前渲染核对后直接修正断言，未形成独立修复提交）。
+- Done right: 用 `GO111MODULE=off go run` 的临时程序实际渲染 agents 模板并 grep 输出，再按真实字符串写断言；同法核对了 certipnew 的字段与属性顺序。
+- Seen 1× (2026-12-14).

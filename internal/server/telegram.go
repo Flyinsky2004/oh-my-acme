@@ -375,7 +375,11 @@ func (t *TelegramController) showCertificates(ctx context.Context, b *bot.Bot, c
 	sort.Slice(certs, func(i, j int) bool { return certs[i].RootDomain < certs[j].RootDomain })
 	rows := make([][]models.InlineKeyboardButton, 0, len(certs)+2)
 	for _, cert := range certs {
-		rows = append(rows, telegramRow(telegramButton(cert.RootDomain, "tg:cert:"+cert.ID)))
+		label := cert.RootDomain
+		if cert.Kind == domain.CertificateKindIP {
+			label = "IP " + cert.RootDomain
+		}
+		rows = append(rows, telegramRow(telegramButton(label, "tg:cert:"+cert.ID)))
 	}
 	rows = append(rows, telegramRow(telegramButton("新建证书", "tg:cert-new")), telegramRow(telegramButton("返回菜单", "tg:home")))
 	t.send(ctx, b, chatID, fmt.Sprintf("证书列表（%d）", len(certs)), telegramKeyboard(rows))
@@ -414,7 +418,21 @@ func (t *TelegramController) confirmCertificateAction(ctx context.Context, b *bo
 	}
 	t.setPending(chatID, telegramPending{Kind: action + "-certificate", RootDomain: certID, ExpiresAt: time.Now().Add(2 * time.Minute)})
 	message := fmt.Sprintf("警告：是否要对「%s」执行「%s」操作？", cert.RootDomain, label)
-	if action == "deploy" {
+	if cert.Kind == domain.CertificateKindIP {
+		// IP certificates follow the same single-target rules as the Web UI.
+		target := "未绑定"
+		if len(cert.TargetAgents) == 1 {
+			target = cert.TargetAgents[0]
+			if agent := state.Agents[cert.TargetAgents[0]]; agent != nil {
+				target = agentLabel(agent)
+			}
+		}
+		message = fmt.Sprintf("警告：是否要对 IP 证书「%s」执行「%s」操作？\n\n唯一目标 Agent：%s", cert.RootDomain, label, target)
+		if action != "deploy" {
+			message += "\n签发成功后会自动下发到这台 Agent。"
+		}
+	}
+	if action == "deploy" && cert.Kind != domain.CertificateKindIP {
 		names := make([]string, 0, len(cert.TargetAgents))
 		for _, id := range cert.TargetAgents {
 			name := id
@@ -448,6 +466,10 @@ func (t *TelegramController) startIssue(ctx context.Context, b *bot.Bot, chatID 
 	}
 	if started {
 		t.srv.log.Info("telegram privileged action", "action", "issue_certificate", "chat_id", chatID, "certificate_id", certID)
+		if cert.Kind == domain.CertificateKindIP {
+			t.send(ctx, b, chatID, "已开始异步签发 IP 证书 "+cert.RootDomain+"。签发成功后会自动下发到绑定的唯一 Agent。", nil)
+			return
+		}
 		t.send(ctx, b, chatID, "已开始异步签发 "+cert.RootDomain+"。手动签发完成后不会自动部署；请选择“异步部署”进行下发。", nil)
 		return
 	}

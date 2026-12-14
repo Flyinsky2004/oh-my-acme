@@ -114,10 +114,21 @@ type AgentDeployState struct {
 	RetryCount    int             `json:"retry_count"`
 }
 
+// Certificate kinds. The empty value is equivalent to CertificateKindDomain so
+// every legacy record keeps the original DNS-01/wildcard behaviour.
+const (
+	CertificateKindDomain = "dns"
+	CertificateKindIP     = "ip"
+)
+
 // Certificate is the top-level aggregate: configuration plus the current
 // issued version plus per-Agent deployment state.
 type Certificate struct {
-	ID           string                       `json:"id"`
+	ID string `json:"id"`
+	// Kind distinguishes domain certificates (empty or "dns") from a single
+	// public-IP certificate ("ip"). IP certificates have exactly one target
+	// Agent, one IP SAN equal to RootDomain and no Cloudflare credential.
+	Kind         string                       `json:"kind,omitempty"`
 	RootDomain   string                       `json:"root_domain"`
 	SanDomains   []string                     `json:"san_domains"`
 	CredentialID string                       `json:"credential_id"`
@@ -131,6 +142,12 @@ type Certificate struct {
 	DeployStatus OperationStatus              `json:"deploy_status,omitempty"`
 	LastError    string                       `json:"last_error,omitempty"`
 	CreatedAt    time.Time                    `json:"created_at"`
+}
+
+// IsIP reports whether the certificate is a single public-IP certificate.
+// Legacy records with an empty Kind are domain certificates.
+func (c *Certificate) IsIP() bool {
+	return c != nil && c.Kind == CertificateKindIP
 }
 
 // Agent is a target machine that receives certificates.

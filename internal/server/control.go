@@ -21,6 +21,10 @@ var (
 	// errCertificateSelectionNotFound rejects a token whose selected
 	// certificate does not exist (or was deleted) at mint time.
 	errCertificateSelectionNotFound = errors.New("selected certificate not found")
+	// errCertificateSelectionKind rejects a token that tries to select an IP
+	// certificate. IP certificates bind exactly one Agent at creation time, so
+	// registration-time binding must never rewrite that target.
+	errCertificateSelectionKind = errors.New("IP 证书不支持通过注册令牌绑定")
 )
 
 // registerBeforeConsume is a test seam invoked after the CSR is signed and
@@ -148,17 +152,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		// Bind the new agent to the certificates selected when the token was
 		// minted. A certificate deleted in the meantime is skipped so the
-		// still-valid token can complete; existing targets and deploy records
-		// are preserved and the binding is idempotent.
-		for _, certID := range rec.CertificateIDs {
-			cert := st.Certificates[certID]
-			if cert == nil {
-				continue
-			}
-			if !containsString(cert.TargetAgents, agentID) {
-				cert.TargetAgents = append(cert.TargetAgents, agentID)
-			}
-		}
+		// still-valid token can complete; IP certificates are never bound here
+		// (their single target is fixed at creation) and existing targets and
+		// deploy records are otherwise preserved and the binding is idempotent.
+		bindAgentToCertificates(st, agentID, rec.CertificateIDs)
 		return nil
 	})
 	if err != nil {
@@ -239,8 +236,12 @@ func (s *Server) CreateAgentTokenWithCertificates(name string, certificateIDs []
 	selected := dedupeStrings(certificateIDs)
 	err = s.st.WithState(true, func(st *domain.State) error {
 		for _, certID := range selected {
-			if st.Certificates[certID] == nil {
+			cert := st.Certificates[certID]
+			if cert == nil {
 				return fmt.Errorf("%w: %s", errCertificateSelectionNotFound, certID)
+			}
+			if cert.Kind == domain.CertificateKindIP {
+				return fmt.Errorf("%w: %s", errCertificateSelectionKind, certID)
 			}
 		}
 		st.Tokens[token] = &domain.TokenRecord{
@@ -258,16 +259,41 @@ func (s *Server) CreateAgentTokenWithCertificates(name string, certificateIDs []
 	return token, agentID, nil
 }
 
-// DeleteAgent disables/removes an agent from the store.
+// DeleteAgent removes an agent from the store. Domain certificates drop the
+// agent from their target lists. IP certificates keep their explicit binding
+// but are disabled: their issued private key must never be rebound to another
+// machine, and deploys to the removed Agent fail closed.
 func (s *Server) DeleteAgent(agentID string) {
 	_ = s.st.WithState(true, func(st *domain.State) error {
 		delete(st.Agents, agentID)
 		for _, c := range st.Certificates {
+			if c.Kind == domain.CertificateKindIP {
+				if containsString(c.TargetAgents, agentID) {
+					c.Enabled = false
+					delete(c.Deploys, agentID)
+				}
+				continue
+			}
 			c.TargetAgents = removeString(c.TargetAgents, agentID)
 			delete(c.Deploys, agentID)
 		}
 		return nil
 	})
+}
+
+// bindAgentToCertificates appends a newly registered Agent to each selected
+// domain certificate. IP certificates are skipped: a forged or legacy token
+// must not be able to rewrite their single fixed target.
+func bindAgentToCertificates(st *domain.State, agentID string, certificateIDs []string) {
+	for _, certID := range certificateIDs {
+		cert := st.Certificates[certID]
+		if cert == nil || cert.Kind == domain.CertificateKindIP {
+			continue
+		}
+		if !containsString(cert.TargetAgents, agentID) {
+			cert.TargetAgents = append(cert.TargetAgents, agentID)
+		}
+	}
 }
 
 // --- small helpers ---

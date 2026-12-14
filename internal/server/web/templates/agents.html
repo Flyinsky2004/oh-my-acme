@@ -120,7 +120,10 @@
               {{end}}
               {{if .UpdateError}}<div class="err" role="alert">{{.UpdateError}}</div>{{end}}
             </td>
-            <td><button class="button-danger" type="button" hx-post="/agents/{{.ID}}/delete" hx-confirm="警告：是否要对 Agent「{{.Name}}」执行「删除」操作？">{{template "icon-delete"}}删除</button></td>
+            <td><div class="cell-actions">
+              <a class="button button-ghost" href="/certificates/new?kind=ip&agent_id={{.ID}}">{{template "icon-certificate"}}申请 IP 证书</a>
+              <button class="button-danger" type="button" hx-post="/agents/{{.ID}}/delete" hx-confirm="警告：是否要对 Agent「{{.Name}}」执行「删除」操作？">{{template "icon-delete"}}删除</button>
+            </div></td>
           </tr>
         {{end}}
         </tbody>

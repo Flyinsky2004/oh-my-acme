@@ -21,14 +21,4 @@
 <section class="glass-panel" aria-label="证书日志">
   {{template "certificate-log-content" .}}
 </section>
-<script>
-(function () {
-  function scrollLog() {
-    var element = document.getElementById('certificate-log');
-    if (element) element.scrollTop = element.scrollHeight;
-  }
-  scrollLog();
-  document.body.addEventListener('htmx:afterSwap', scrollLog);
-})();
-</script>
 {{end}}

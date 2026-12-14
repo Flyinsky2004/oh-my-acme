@@ -3,6 +3,7 @@
   <td class="cell-primary cert-domain">
     <span class="cert-domain-name">{{.RootDomain}}</span>
     <span class="cert-meta-line">
+      {{if .IsIP}}<span class="badge running">IP 证书</span>{{end}}
       {{if .Enabled}}<span class="badge success">已启用</span>{{else}}<span class="badge disabled">已停用</span>{{end}}
       {{if .SANCount}}<span class="cert-meta-chip">{{.SANCount}} 个 SAN</span>{{end}}
     </span>
@@ -42,7 +43,7 @@
     {{else if .Deploying}}
       <button type="button" disabled>{{template "icon-refresh"}}下发中</button>
     {{else}}
-      <button type="button" hx-post="/certificates/{{.ID}}/issue" hx-target="#cert-{{.ID}}" hx-swap="outerHTML" hx-confirm="警告：是否要对「{{.RootDomain}}」执行「签发证书」操作？">{{template "icon-issue"}}签发</button>
+      <button type="button" hx-post="/certificates/{{.ID}}/issue" hx-target="#cert-{{.ID}}" hx-swap="outerHTML" hx-confirm="{{.IssueConfirm}}">{{template "icon-issue"}}签发</button>
     {{end}}
     <button type="button" class="secondary" hx-get="/certificates/{{.ID}}/deploy" hx-target="#certificate-deploy-content" hx-disabled-elt="this" aria-haspopup="dialog" aria-controls="certificate-deploy-dialog" {{if not .CanDeploy}}disabled title="{{.DeployDisabledReason}}" aria-label="下发不可用：{{.DeployDisabledReason}}"{{end}}>{{template "icon-deploy"}}{{if .CanDeploy}}下发{{else}}{{.DeployDisabledReason}}{{end}}</button>
     <a class="button button-ghost" href="/certificates/{{.ID}}/log">{{template "icon-log"}}日志</a>

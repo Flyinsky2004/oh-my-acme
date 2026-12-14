@@ -174,6 +174,51 @@ func TestNotifyAdminLoginSendsToConfiguredChat(t *testing.T) {
 // A notification is queued under the authorization that existed at login time.
 // The send-time check must drop it if the authorized chat or the bot changed,
 // instead of delivering to the old chat.
+// Exercise the real login handler, not just recordAdminLogin, so a regression
+// in the HTTP path or in the success gate is caught.
+func TestAdminLoginHandlerNotifiesTelegram(t *testing.T) {
+	const token = "123456:TESTTOKEN"
+	api, capture := fakeTelegramServer(t)
+	web := loginHistoryWeb(t)
+	web.srv.ctx = context.Background()
+	if err := web.srv.setAdminPassword("admin", "test-password"); err != nil {
+		t.Fatal(err)
+	}
+	if err := web.srv.st.WithState(true, func(state *domain.State) error {
+		state.Config.TelegramEnabled = true
+		state.Config.TelegramToken = token
+		state.Config.TelegramChatID = 123
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	attachTestTelegramBot(t, web.srv, api.URL, token)
+
+	form := url.Values{
+		"username":         {"admin"},
+		"password":         {"test-password"},
+		"browser_metadata": {`{"platform":"MacIntel","timezone":"Asia/Shanghai"}`},
+	}
+	r := httptest.NewRequest("POST", "/login", strings.NewReader(form.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("User-Agent", "Mozilla/5.0 (Macintosh) Chrome/140.0.0.0 Safari/537.36")
+	rw := httptest.NewRecorder()
+	web.Handler().ServeHTTP(rw, r)
+	if rw.Code != http.StatusFound {
+		t.Fatalf("login returned %d, want 302", rw.Code)
+	}
+
+	chat, text := capture.first(t)
+	if chat != "123" {
+		t.Fatalf("notification sent to chat %q, want 123", chat)
+	}
+	for _, want := range []string{"后台登录通知", "用户名：admin", "MacIntel", "电脑 / macOS"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("notification does not contain %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestTelegramSendDropsStaleAuthorization(t *testing.T) {
 	const token = "123456:TESTTOKEN"
 	api, capture := fakeTelegramServer(t)

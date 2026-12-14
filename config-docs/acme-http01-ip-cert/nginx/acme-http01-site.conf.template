@@ -1,0 +1,24 @@
+# oh-my-acme HTTP-01 challenge endpoint (standalone drop-in).
+# Installed by shared/scripts/install-acme-http01.sh; __SERVER_IP__ is replaced
+# with the public IP the agent issues/validates for.
+#
+# Requests whose Host equals __SERVER_IP__ are captured by this block: only
+# /.well-known/acme-challenge/ is served from the agent webroot, everything
+# else on that IP returns 404. If this host already serves content on the bare
+# IP, do not use this file: merge acme-http01-location.conf into the server
+# block that serves that IP instead.
+server {
+    listen 80;
+    listen [::]:80;
+    server_name __SERVER_IP__;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root __WEBROOT__;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 404;
+    }
+}

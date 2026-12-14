@@ -229,3 +229,9 @@
 - 修复的 commit：`d3f3b49`，提取 `commitIssuedVersion` 在 IP 发布时置 `DeployStatus=pending`，新增 `autoDeployIPAfterIssue`/`markIPAutoDeployFailed` 持久化失败状态与下发日志。复验发现该写入未检查事务错误且可能覆盖已开始的手工重试，`2505438` 补查事务结果并跳过运行中和成功状态。
 - Done right: `TestCommitIssuedVersionResetsDeployStateForIP`、`TestMarkIPAutoDeployFailedPersistsStateAndLog`、`TestAutoDeployIPAfterIssueRecordsStartFailure`、`TestIPDeployStartFailureDoesNotOverwriteRetry` 覆盖；构建级仅编译未执行。
 - Seen 1× (2026-12-14).
+
+**计划只在本地合并时，先核对外部同步机制，并在每次推进 main 后复核远端引用。**
+- 2026-12-14 IP 证书集成计划只合入本地 main。主会话未执行推送命令，但本机 origin/main 的 reflog 在三次快进后 7–8 秒分别记录了对 `5b86dcb`、`cbb854b`、`4063c70` 的 `update by push`，GitHub main 也已更新。仓库内未发现生效的 post-merge 钩子，推送来源待查。
+- 修复的 commit：无。只读复核了远端并告知用户，未改写共享历史。
+- Done right: 对比 `git reflog show main --date=iso` 与 `git reflog show refs/remotes/origin/main --date=iso` 的时间和提交，再以只读方式核对远端头。若要求保持远端不变，在确认同步来源前先在独立分支集成，避免推进被同步的 main。
+- Seen 1× (2026-12-14).

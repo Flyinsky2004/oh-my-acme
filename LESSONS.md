@@ -110,11 +110,11 @@
 - Done right: 赋值写成 `VAR="$(cmd)"`，结尾为 `)"`；用 DEBUG trap 查看 `BASH_COMMAND` 发现多行被合并，确认命令边界后再运行。
 - Seen 1× (2026-12-12).
 
-**本地验证使用普通虚构值或运行时随机值，避免占位文本触发工具环境的值展开。**
-- 2026-12-12 证书页 UI 验证脚本使用了占位样式字符串，执行前被工具环境替换为来源未确认、可能敏感的值。已知经过本地验证流程和临时文件，未进入 Git。工具历史底层是否保留原值待查。无项目 issue。
-- 修复的 commit：无；清理临时脚本和本地验证目录，验证改用运行时随机生成的测试口令。
-- Done right: 工具输入和临时文件中只写普通虚构值或运行时生成值；需要占位时使用不含敏感前缀的普通文本。
-- Seen 1× (2026-12-12).
+**本地验证与测试源码只写普通虚构值或运行时随机值，写入后复核，避免工具环境把字面量替换为未确认值。**
+- 2026-12-12 证书页 UI 验证脚本使用了占位样式字符串，执行前被工具环境替换为来源未确认、可能敏感的值。已知经过本地验证流程和临时文件，未进入 Git。工具历史底层是否保留原值待查。无项目 issue。2026-12-14 IP 签发的测试源码把 challenge token 写成普通字面量后同样被替换为未知值，并进入当时的本地提交；同轮改用 `adapter-token` 并 `--amend` 为 `ed8895f`，未推送，工具历史是否保留原值待查。
+- 修复的 commit：无；2026-12-12 清理临时脚本和本地验证目录，改用运行时随机测试口令；2026-12-14 由 `ed8895f` 替换测试字面量并复核。
+- Done right: 工具输入和临时/测试文件中只写普通虚构值或运行时生成值；写入后立即 grep 复核是否被替换，发现异常先替换再提交。
+- Seen 2× (2026-12-12, 2026-12-14).
 
 **把验证通过的 PEM 块写到同一个文件前，重新编码各块以保留分隔换行。**
 - 2026-12-12 P-384 Agent 迁移的未提交初稿直接把请求中的证书 PEM 拼到私钥前。证书块可以在文件末尾结束且没有换行，直接拼接会把两个 PEM 边界放在同一行，导致重启无法读取已切换的身份。由实现审阅发现，无项目 issue。
@@ -151,3 +151,15 @@
 - 修复的 commit：`3c7803a`，容量满时仅清理过期项或淘汰最旧未封禁项；若全表均为未到期封禁则拒绝写入新源（记录 `ban_skipped=capacity_full`）并保留全部有效封禁，同时对新源高置信探测仍立即返回 `404`。
 - Done right: `recordSignal` 仅从 `unbanned.Back()` 回收槽位而不触碰未到期 `banned` 列表，`serveHTTP` 对未入表的高置信探测仍立即返回 `404`；由 `TestScanGuardBoundsSanitizedLogsAndConcurrency` 断言已生效封禁不被驱逐且溢出新源返回 `404`。
 - Seen 1× (2026-12-12).
+
+**IP 模式的 SAN 契约是恰好一项等于规范 IP，不能按“禁止混合”推断成必须为空。**
+- `ed3ec66` 的 `validateIPIssueOptions` 要求 `len(opts.SAN)==0`，与 SPEC 第六节“SAN 正好一项相同的规范地址”相反；Server 按契约传入 SAN 时 IP 签发必然失败，2026-12-14 验收退回发现。
+- 修复的 commit：`ed8895f`，改为 IPAddress、RootDomain、SAN[0] 均严格等于 `NormalizePublicIP` 的规范裸 IP，拒绝空、多项、混合与不规范写法。
+- Done right: 写校验前逐字核对 SPEC 第六节共享契约；`validateIPIssueOptions` 的测试覆盖三项一致、非规范 IPv6、空/多项/重复/混合 SAN。本轮构建级，仅编译测试未执行。
+- Seen 1× (2026-12-14).
+
+**ACME 库错误只保留阶段、标准 problem 类型/状态与 ctx；只清理通过校验且已尝试下发的挑战。**
+- `ed3ec66` 在目录、账号与订单失败时通过 `%w` 或 `Problem.Detail` 透出 acmez 原始文本（该版本 `acme/http.go` 会格式化 `raw='%s'` 和响应正文），且 CleanUp 无条件转发挑战对象，Present 校验失败时可能误删其他 token；2026-12-14 验收退回发现。
+- 修复的 commit：`ed8895f`，新增 `safeACMEError` 仅保留阶段、标准 `urn:ietf:params:acme:error:` 类型、状态与 ctx；适配器在 Present 通过校验后记录 token→key authorization，CleanUp 仅按记录匹配执行一次，零 token 时回退到唯一未清理记录。
+- Done right: 读 acmez `client.go`/`challenge.go` 确认 initiate 响应可能缺少 keyAuthorization、失败时可能返回零挑战；`TestSafeACMEErrorRedactsExternalContent`、`TestHTTP01AdapterCleanupUsesRecordedMaterial`、`TestHTTP01AdapterCleanupRequiresMatchingPresentation`、`TestIPIssueInvalidChallengeIdentifierSkipsCleanup` 与 `TestIPIssueInitiateFailureCleansUp` 覆盖。构建级，仅编译未执行。
+- Seen 1× (2026-12-14).

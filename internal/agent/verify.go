@@ -41,6 +41,10 @@ import (
 // it authenticates the server connection and must never be confused with the
 // deployed chain.
 func verifyCertMaterial(req protocol.DeployRequest) error {
+	root, kind, err := classifyCertificateRoot(req.RootDomain)
+	if err != nil {
+		return fmt.Errorf("root domain: %w", err)
+	}
 	chain, err := parseCertChainStrict([]byte(req.FullchainPEM))
 	if err != nil {
 		return fmt.Errorf("fullchain.pem: %w", err)
@@ -71,7 +75,7 @@ func verifyCertMaterial(req protocol.DeployRequest) error {
 			return err
 		}
 	}
-	if err := checkLeaf(leaf, req.RootDomain, now); err != nil {
+	if err := checkLeaf(leaf, root, kind, now); err != nil {
 		return err
 	}
 	if err := checkChain(chain, now); err != nil {
@@ -187,8 +191,10 @@ func decodeOnePEMStrict(data []byte) (*pem.Block, []byte, error) {
 }
 
 // checkLeaf validates the leaf's validity window, purpose, and names. now is
-// shared with x509.Verify so the time policy is consistent.
-func checkLeaf(leaf *x509.Certificate, root string, now time.Time) error {
+// shared with x509.Verify so the time policy is consistent. IP deployments
+// require exactly one matching IP SAN; domain deployments keep requiring the
+// root and its wildcard.
+func checkLeaf(leaf *x509.Certificate, root string, kind deployKind, now time.Time) error {
 	if root == "" {
 		return errors.New("certificate: root domain is empty")
 	}
@@ -215,6 +221,9 @@ func checkLeaf(leaf *x509.Certificate, root string, now time.Time) error {
 		if !ok {
 			return errors.New("leaf certificate is not valid for TLS server authentication")
 		}
+	}
+	if kind == deployKindIP {
+		return checkIPLeafSAN(leaf, root)
 	}
 	if !hasSAN(leaf, root) {
 		return fmt.Errorf("certificate does not cover %s", root)

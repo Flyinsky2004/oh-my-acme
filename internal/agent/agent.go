@@ -16,7 +16,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -62,6 +61,11 @@ type Agent struct {
 
 	deployMu sync.Mutex
 	identity identityRotation
+
+	// http01Mu serializes challenge file mutations. It is separate from
+	// deployMu so a slow nginx reload never blocks challenge publication.
+	http01Mu   sync.Mutex
+	http01Root *os.Root // nil when http01_webroot is not configured
 }
 
 // New builds an Agent, resolving the nginx/systemctl paths from a fixed
@@ -85,6 +89,13 @@ func New(cfg Config, log *slog.Logger) (*Agent, error) {
 	a.nginxInstalled = a.nginxPath != ""
 	a.runFn = runCommand
 	a.nginxTimeout = defaultNginxTimeout
+	if cfg.HTTP01Webroot != "" {
+		root, err := openHTTP01Webroot(cfg.HTTP01Webroot)
+		if err != nil {
+			return nil, fmt.Errorf("config: http01_webroot: %w", err)
+		}
+		a.http01Root = root
+	}
 	return a, nil
 }
 
@@ -145,6 +156,7 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("POST "+protocol.AgentAPIPrefix+"/deploy", a.handleDeploy)
 	mux.HandleFunc("POST "+protocol.AgentAPIPrefix+"/update", a.handleUpdate)
 	mux.HandleFunc("POST "+protocol.IdentityRotationPath, a.handleIdentityRotation)
+	mux.HandleFunc("POST "+protocol.HTTP01Path, a.handleHTTP01)
 	return mux
 }
 
@@ -216,7 +228,7 @@ func (a *Agent) handleDeploy(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, protocol.DeployResponse{Success: false, NginxStatus: "unknown", Error: "invalid request: " + err.Error(), Log: "invalid request: " + err.Error()})
 		return
 	}
-	if !safeDomain.MatchString(req.RootDomain) {
+	if _, _, err := classifyCertificateRoot(req.RootDomain); err != nil {
 		writeJSON(w, protocol.DeployResponse{Success: false, NginxStatus: "unknown", Error: "invalid root domain", Log: "invalid root domain"})
 		return
 	}
@@ -249,7 +261,13 @@ func (a *Agent) deploy(req protocol.DeployRequest) (resp protocol.DeployResponse
 		return resp
 	}
 
-	dir := filepath.Join(a.cfg.CertDir, req.RootDomain)
+	dir, err := certificateDir(a.cfg.CertDir, req.RootDomain)
+	if err != nil {
+		resp.NginxStatus = "unknown"
+		resp.Error = "invalid certificate directory"
+		logf("ERROR: %s", resp.Error)
+		return resp
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		resp.NginxStatus = "unknown"
 		resp.Error = "create cert dir: " + err.Error()

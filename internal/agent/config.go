@@ -87,6 +87,12 @@ type Config struct {
 	AgentID   string `json:"agent_id,omitempty"`
 	Name      string `json:"name,omitempty"`
 
+	// HTTP01Webroot is the absolute directory whose fixed
+	// .well-known/acme-challenge subtree may receive ACME HTTP-01 files.
+	// Empty (the default) disables the endpoint; it is never derived from
+	// CertDir or another default.
+	HTTP01Webroot string `json:"http01_webroot,omitempty"`
+
 	// AllowedServerCIDRs limits which source addresses may reach the Agent's
 	// TLS listener. The first successful registration records the actual Server
 	// peer address; existing installations derive it once from ServerURL.

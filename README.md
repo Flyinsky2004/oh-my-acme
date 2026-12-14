@@ -34,6 +34,127 @@ go run ./cmd/server -config ./server/config.example.json
 
 `v0.1.0` 本身没有更新接口，因此从 `v0.1.0` 迁移到第一个支持 Web 更新的版本时，Server 和现有 Agent 都需要最后手动运行一次新版安装脚本。现有 Agent 已有 `config.json` 时只需传 `-version`，不需要重新注册；之后的版本才能通过 Web UI 升级。
 
+## 公网 IP 证书（HTTP-01 Webroot）
+
+Agent 可在目标机器上按需发布 ACME HTTP-01 挑战文件，使证书用于裸公网 IPv4 / IPv6 地址。该功能默认关闭；未配置时 Agent 对挑战请求返回 `409`，已有域名证书的部署和续期不受影响。
+
+HTTP-01 由 CA 从公网访问 80 端口读取挑战文件。仅支持全局可用的公网单播地址；私网、回环、链路本地、CGNAT、文档与基准测试地址、映射地址等会在签发和部署两处被拒绝，也不会被当作域名处理。
+
+### 1. 升级主控与 Agent
+
+Server 与 Agent 都需要升级到包含 IP 签发与 `http01_webroot` 支持的版本。只升级一端时 IP 签发会失败，域名证书不受影响。
+
+已有 Agent 升级沿用安装脚本，脚本会保留现有 `config.json`、身份和证书，不需要重新注册：
+
+```bash
+sudo ./install-agent.sh -version <新版本>
+```
+
+### 2. 创建专用 Webroot
+
+由 root（或管理该机器的可信账户）预建专用目录。不要指向 `cert_dir`、Agent 配置或任何包含私钥的目录，也不要让网站进程（如 `www-data`）拥有写权限：
+
+```bash
+sudo install -d -o root -g root -m 0755 /var/lib/oh-my-acme/http01
+```
+
+Agent 只会在其中创建 `.well-known` 与 `.well-known/acme-challenge` 两级固定目录，并以 `0644` 写入单个挑战文件；清理时只删除 token 名对应且内容完全匹配的普通文件，不递归清空目录，不跟随符号链接。Webroot 及其父目录应保持仅可信账户可写。
+
+### 3. 启用 Agent 配置
+
+编辑 `/opt/oh-my-acme-agent/config.json`，加入绝对、规范（无尾随斜杠）的路径，保留其余字段：
+
+```json
+{
+  "http01_webroot": "/var/lib/oh-my-acme/http01"
+}
+```
+
+```bash
+sudo chmod 600 /opt/oh-my-acme-agent/config.json
+sudo systemctl restart oh-my-acme-agent
+```
+
+路径必须是已存在的目录；相对路径、符号链接或普通文件会使 Agent 拒绝启动，不会回退到 `/var/www/html` 等默认目录。删除该字段即恢复关闭。
+
+### 4. Nginx 发布挑战
+
+80 端口需要一个匹配该 IP 的 `server`（或默认虚拟主机），把 `^~ /.well-known/acme-challenge/` 指向 Webroot。不要在这些 `server` 上使用 server 级别的重定向，否则 CA 的请求会被 301/302 带走；跳转应只放在 `location /` 中。
+
+```nginx
+server {
+    listen 80 default_server;
+    listen [::]:80 default_server;
+    server_name 203.0.113.10;   # 替换为实际公网 IP；无匹配域名时用默认 server
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/lib/oh-my-acme/http01;
+        default_type text/plain;
+        try_files $uri =404;
+    }
+
+    location / {
+        return 404;
+    }
+}
+```
+
+- 80 端口已有默认站点时，把同样的 `location` 加进实际承接该 IP 的 `server`，并确认多个 `server` 之间 `server_name` / `default_server` 的选择。
+- IPv6 需要 `listen [::]:80`，并在防火墙放行 80/tcp。
+- 不要为此开放 Agent 管理端口（默认 9123），mTLS 控制面必须保持私有。
+
+校验并加载：
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+可先放一个内容随机的临时文件，确认公网能读到确切内容（不要使用真实账号材料）：
+
+```bash
+echo self-test-$(date +%s) | sudo tee /var/lib/oh-my-acme/http01/.well-known/acme-challenge/selftest
+curl -fsS http://203.0.113.10/.well-known/acme-challenge/selftest
+sudo rm /var/lib/oh-my-acme/http01/.well-known/acme-challenge/selftest
+```
+
+返回内容一致即通；返回 404、301/302 或另一个站点页面说明 `server` / `root` 配置不对。
+
+### 5. 首次签发与 HTTPS
+
+首次部署前这台机器还没有证书文件，此时先不要配置 443 证书行，否则 `nginx -t` 会失败。
+
+1. 在 Web 选择新建证书的 IP / Agent 入口，根域名填写这台机器的实际对外公网地址（规范裸 IP，不带协议、方括号、端口或 CIDR），确认签发会自动下发到本机，再用预发布（staging）CA 试签。
+2. 预发布证书只验证流程，浏览器和多数客户端不信任；流程确认后再改用生产 CA 签发。
+3. 签发成功后 Agent 自动写入 `cert_dir/<公网IP>/`，默认即 `/opt/oh-my-acme-agent/certs/<公网IP>/` 下的 `fullchain.pem`、`privkey.pem` 等文件。
+4. 此时再添加 443 配置并手动检查一次：
+
+```nginx
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name 203.0.113.10;   # 替换为实际公网 IP
+
+    ssl_certificate     /opt/oh-my-acme-agent/certs/203.0.113.10/fullchain.pem;
+    ssl_certificate_key /opt/oh-my-acme-agent/certs/203.0.113.10/privkey.pem;
+    # 其余站点配置按原样保留
+}
+```
+
+```bash
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+此后续期由 Server 自动发起，Agent 写入新证书后自行执行 `nginx -t` 并 reload，无需人工介入。证书目录按规范裸 IP 命名（IPv6 含冒号，在 Linux 文件名中合法），不要手工改名。
+
+说明与限制：
+
+- 纯 IP 证书不经过 DNS，本功能不需要也不使用 Cloudflare。
+- ACME 的 IP 证书属于短期证书，续期频率高于域名证书；Server 与 Agent 都需保持运行且版本支持 HTTP-01。
+- 注册时记录的是主控实际连接到的 Agent 来源；Agent 在 Web 中的登记地址如与实际对外地址不同，请先修改为实际公网地址再签发。
+- 仅支持公网单播地址；内网、回环、链路本地、保留或文档地址不会被接受。
+- 部署复用域名证书的校验：单个匹配的 `iPAddress` SAN、证书时间、私钥匹配、用途、链和扩展；失败会回滚并保留旧文件。
+- 挑战只通过 80 端口的静态文件提供，控制端（默认 9123）保持私有，不要把 Agent 暴露到公网。
+
 ## Agent 来源限制
 
 Agent 首次注册成功后会把实际连接到的 Server IP 记录为精确的

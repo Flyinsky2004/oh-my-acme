@@ -24,7 +24,6 @@ import (
 
 	"github.com/Flyinsky2004/oh-my-acme/internal/pki"
 	"github.com/Flyinsky2004/oh-my-acme/internal/protocol"
-	"github.com/Flyinsky2004/oh-my-acme/internal/updater"
 )
 
 // Version is set at build time via -ldflags.
@@ -56,7 +55,7 @@ type Agent struct {
 	nginxTimeout time.Duration
 
 	updateMu  sync.Mutex
-	updateFn  func(context.Context, string) (string, error)
+	updateFn  func(context.Context, string, string) (string, error)
 	restartCh chan struct{}
 
 	deployMu sync.Mutex
@@ -81,9 +80,7 @@ func New(cfg Config, log *slog.Logger) (*Agent, error) {
 		return nil, fmt.Errorf("config: mTLS identity (cert_file/key_file/server_ca_file) is required")
 	}
 	a := &Agent{cfg: cfg, log: log, started: time.Now(), restartCh: make(chan struct{}, 1)}
-	a.updateFn = func(ctx context.Context, target string) (string, error) {
-		return updater.UpdateTo(ctx, updater.ComponentAgent, Version, target)
-	}
+	a.updateFn = a.updateBinary
 	a.nginxPath = resolveFirst(whitelistedNginx)
 	a.systemctlPath = resolveFirst(whitelistedSystemctl)
 	a.nginxInstalled = a.nginxPath != ""
@@ -197,9 +194,13 @@ func (a *Agent) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, protocol.UpdateResponse{AgentID: a.cfg.AgentID, CurrentVersion: Version, Error: err.Error()})
 		return
 	}
+	// The digest header is read only after the Server's client certificate has
+	// been verified by the mTLS listener. Empty means an old Server: the Agent
+	// then uses GitHub and never the untrusted distribution path.
+	archiveSHA256 := strings.TrimSpace(r.Header.Get(protocol.UpdateArchiveSHA256Header))
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
 	defer cancel()
-	target, err := a.updateFn(ctx, req.Version)
+	target, err := a.updateFn(ctx, req.Version, archiveSHA256)
 	if err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		writeJSON(w, protocol.UpdateResponse{

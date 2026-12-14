@@ -37,6 +37,7 @@ var registerBeforeConsume func()
 func (s *Server) ControlHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST "+protocol.ControlAPIPrefix+"/register", s.handleRegister)
+	mux.HandleFunc("GET /agent-dist/{version}/{file}", s.handleAgentDist)
 	return mux
 }
 

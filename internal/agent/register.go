@@ -212,29 +212,44 @@ func RegisterWithKey(ctx context.Context, serverURL, token, agentID, name string
 	}, nil
 }
 
-// registrationEndpoint validates serverURL and returns the fixed registration
-// endpoint. Only HTTPS is accepted; userinfo, queries, fragments and malformed
-// hosts are rejected so the token cannot be steered to another origin.
-func registrationEndpoint(serverURL string) (string, error) {
+// parseServerURL validates a configured server URL shared by registration and
+// the optional release distribution path. Only HTTPS is accepted; userinfo,
+// queries, fragments, opaque forms and malformed hosts are rejected so a token
+// or digest cannot be steered to another origin. An empty value returns
+// (nil, nil); callers decide whether it is an error.
+func parseServerURL(serverURL string) (*url.URL, error) {
 	raw := strings.TrimSpace(serverURL)
 	if raw == "" {
-		return "", errors.New("server URL is required")
+		return nil, nil
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid server URL: %w", err)
+		return nil, fmt.Errorf("invalid server URL: %w", err)
 	}
 	if !strings.EqualFold(u.Scheme, "https") {
-		return "", fmt.Errorf("server URL must use https, got %q", u.Scheme)
+		return nil, fmt.Errorf("server URL must use https, got %q", u.Scheme)
 	}
 	if u.Opaque != "" || u.Host == "" || u.Hostname() == "" {
-		return "", errors.New("server URL must include a host")
+		return nil, errors.New("server URL must include a host")
 	}
 	if u.User != nil {
-		return "", errors.New("server URL must not contain userinfo")
+		return nil, errors.New("server URL must not contain userinfo")
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("server URL must not contain a query or fragment")
+		return nil, errors.New("server URL must not contain a query or fragment")
+	}
+	return u, nil
+}
+
+// registrationEndpoint validates serverURL and returns the fixed registration
+// endpoint.
+func registrationEndpoint(serverURL string) (string, error) {
+	u, err := parseServerURL(serverURL)
+	if err != nil {
+		return "", err
+	}
+	if u == nil {
+		return "", errors.New("server URL is required")
 	}
 	u.Path = path.Join(u.Path, protocol.ControlAPIPrefix, "register")
 	u.RawPath = ""

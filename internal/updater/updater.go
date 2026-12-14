@@ -103,8 +103,12 @@ func newUpdater(client Client, executablePath string, target platform) *updater 
 }
 
 func newGitHubClient() *http.Client {
+	return newGitHubClientWithTimeout(30 * time.Second)
+}
+
+func newGitHubClientWithTimeout(timeout time.Duration) *http.Client {
 	return &http.Client{
-		Timeout:       30 * time.Second,
+		Timeout:       timeout,
 		CheckRedirect: allowGitHubRedirect,
 	}
 }
@@ -219,9 +223,16 @@ func (u *updater) installRelease(ctx context.Context, component Component, targe
 	if err != nil {
 		return "", fmt.Errorf("download archive for %s: %w", target.tag, err)
 	}
+	return u.installArchiveBytes(component, target.tag, archive, expectedDigest)
+}
+
+// installArchiveBytes applies the shared digest verification, extraction and
+// atomic replacement rules. The GitHub asset flow and the Server distribution
+// flow differ only in how the archive and its expected digest are obtained.
+func (u *updater) installArchiveBytes(component Component, tag string, archive, expectedDigest []byte) (string, error) {
 	actualDigest := sha256.Sum256(archive)
 	if !bytes.Equal(actualDigest[:], expectedDigest) {
-		return "", fmt.Errorf("verify archive for %s: SHA-256 mismatch", target.tag)
+		return "", fmt.Errorf("verify archive for %s: SHA-256 mismatch", tag)
 	}
 	binaryName, err := binaryName(component)
 	if err != nil {
@@ -230,11 +241,11 @@ func (u *updater) installRelease(ctx context.Context, component Component, targe
 	if err := u.installArchive(archive, binaryName); err != nil {
 		var completed *replacementCompletedError
 		if errors.As(err, &completed) {
-			return target.tag, fmt.Errorf("install %s: %w", target.tag, err)
+			return tag, fmt.Errorf("install %s: %w", tag, err)
 		}
-		return "", fmt.Errorf("install %s: %w", target.tag, err)
+		return "", fmt.Errorf("install %s: %w", tag, err)
 	}
-	return target.tag, nil
+	return tag, nil
 }
 
 func (u *updater) available(ctx context.Context, component Component, currentVersion string) ([]release, error) {
@@ -299,6 +310,16 @@ func (u *updater) downloadAsset(ctx context.Context, id int64, limit int64) ([]b
 	return u.request(ctx, http.MethodGet, assetURL(id), "application/octet-stream", limit)
 }
 
+// httpStatusError lets callers detect a specific non-200 response without
+// matching the human-readable message.
+type httpStatusError struct {
+	status int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("unexpected HTTP status %d", e.status)
+}
+
 func (u *updater) request(ctx context.Context, method, rawURL, accept string, limit int64) ([]byte, error) {
 	if u.client == nil {
 		return nil, errors.New("nil HTTP client")
@@ -320,7 +341,7 @@ func (u *updater) request(ctx context.Context, method, rawURL, accept string, li
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+		return nil, &httpStatusError{status: resp.StatusCode}
 	}
 	if resp.ContentLength > limit {
 		return nil, fmt.Errorf("response exceeds %d byte limit", limit)

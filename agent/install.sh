@@ -2,10 +2,12 @@
 #
 # oh-my-acme agent install script.
 #
-# Downloads the oh-my-acme-agent binary from a GitHub Release, verifies its
-# SHA-256 checksum, installs it under /opt/oh-my-acme-agent, writes config.json
-# (server URL, one-time token, pinned TLS leaf fingerprint) and a hardened systemd
-# unit, then enables and starts the service. On first start the agent generates
+# Downloads the oh-my-acme-agent binary from a GitHub Release, or from an
+# oh-my-acme Server's optional distribution cache when -dist-base/-dist-pin are
+# given, verifies its SHA-256 checksum, installs it under /opt/oh-my-acme-agent,
+# writes config.json (server URL, one-time token, pinned TLS leaf fingerprint)
+# and a hardened systemd unit, then enables and starts the service. On first
+# start the agent generates
 # a private key + CSR and registers with the server control port over a pinned
 # leaf fingerprint. The connected Server IP is recorded as an inbound API
 # allowlist, and the one-time token is then cleared from config.json.
@@ -13,6 +15,7 @@
 # Usage:
 #   sudo ./install.sh -server https://SRV:9444 -token XXX -ca-fingerprint SHA256:XXX
 #   sudo ./install.sh -port 9123
+#   sudo ./install.sh -dist-base https://SRV:9444/agent-dist/vX.Y.Z -dist-pin sha256//XXX
 #
 set -euo pipefail
 umask 077
@@ -56,6 +59,8 @@ TOKEN=""
 CA_FINGERPRINT=""
 NAME=""
 INSTALL_DIR="/opt/oh-my-acme-agent"
+DIST_BASE=""
+DIST_PIN=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -67,8 +72,10 @@ while [ $# -gt 0 ]; do
     -ca-fingerprint|--ca-fingerprint) CA_FINGERPRINT="$2"; shift 2 ;;
     -name|--name)          NAME="$2"; shift 2 ;;
     -config|--config)      set_install_dir "$2"; shift 2 ;;
+    -dist-base|--dist-base) DIST_BASE="$2"; shift 2 ;;
+    -dist-pin|--dist-pin)   DIST_PIN="$2"; shift 2 ;;
     -h|--help)
-      echo "usage: $0 [-version vX.Y.Z] [-repo OWNER/REPO] [-port N] -server URL -token T -ca-fingerprint FP"; exit 0 ;;
+      echo "usage: $0 [-version vX.Y.Z] [-repo OWNER/REPO] [-port N] [-dist-base URL -dist-pin HASH] -server URL -token T -ca-fingerprint FP"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -93,21 +100,39 @@ case "$ARCH" in
   *) echo "unsupported arch: $ARCH" >&2; exit 1 ;;
 esac
 
-if [ "$VERSION" = "latest" ]; then
-  RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+CURL="$(command -v curl || true)"
+WGET="$(command -v wget || true)"
+
+if [ -n "$DIST_BASE" ]; then
+  case "$DIST_BASE" in
+    https://*) ;;
+    *) echo "-dist-base must start with https://" >&2; exit 1 ;;
+  esac
+  DIST_BASE="${DIST_BASE%/}"
+  [ -n "$DIST_PIN" ] || { echo "-dist-pin is required with -dist-base" >&2; exit 1; }
+  [ -n "$CURL" ] || { echo "-dist-base requires curl for TLS pinning" >&2; exit 1; }
+  DOWNLOAD_URL="${DIST_BASE}/oh-my-acme-agent_linux_${GOARCH}.tar.gz"
+  CHECKSUM_URL="${DIST_BASE}/checksums.txt"
 else
-  RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+  if [ "$VERSION" = "latest" ]; then
+    RELEASE_BASE="https://github.com/${REPO}/releases/latest/download"
+  else
+    RELEASE_BASE="https://github.com/${REPO}/releases/download/${VERSION}"
+  fi
+  DOWNLOAD_URL="${RELEASE_BASE}/oh-my-acme-agent_linux_${GOARCH}.tar.gz"
+  CHECKSUM_URL="${RELEASE_BASE}/checksums.txt"
 fi
-DOWNLOAD_URL="${RELEASE_BASE}/oh-my-acme-agent_linux_${GOARCH}.tar.gz"
-CHECKSUM_URL="${RELEASE_BASE}/checksums.txt"
 
 TMP="$(mktemp -d /tmp/oh-my-acme-agent.XXXXXXXX)"
 trap 'rm -rf "$TMP"' EXIT
 trap 'exit 1' HUP INT TERM
 
-CURL="$(command -v curl || true)"
-WGET="$(command -v wget || true)"
-if [ -n "$CURL" ]; then
+if [ -n "$DIST_BASE" ]; then
+  # The pin is the control-port TLS public key; no redirects are allowed so
+  # both files come from the pinned origin.
+  curl --proto '=https' --proto-redir '=https' --max-redirs 0 -k --pinnedpubkey "$DIST_PIN" -fsSL -o "$TMP/archive.tar.gz" "$DOWNLOAD_URL" || { echo "download failed" >&2; exit 1; }
+  curl --proto '=https' --proto-redir '=https' --max-redirs 0 -k --pinnedpubkey "$DIST_PIN" -fsSL -o "$TMP/checksums.txt" "$CHECKSUM_URL" || { echo "checksums download failed" >&2; exit 1; }
+elif [ -n "$CURL" ]; then
   curl --proto '=https' --proto-redir '=https' -fsSL -o "$TMP/archive.tar.gz" "$DOWNLOAD_URL" || { echo "download failed" >&2; exit 1; }
   curl --proto '=https' --proto-redir '=https' -fsSL -o "$TMP/checksums.txt" "$CHECKSUM_URL"   || { echo "checksums download failed" >&2; exit 1; }
 elif [ -n "$WGET" ]; then

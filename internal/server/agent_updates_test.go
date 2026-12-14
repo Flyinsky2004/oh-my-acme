@@ -75,16 +75,17 @@ type agentUpdatesFake struct {
 	server *httptest.Server
 	id     string
 
-	mu           sync.Mutex
-	version      string
-	goos         string
-	goarch       string
-	healthStatus int
-	healthBlock  <-chan struct{}
-	rejectUpdate bool
-	blockUpdate  <-chan struct{}
-	updates      []string
-	healthCalls  int
+	mu            sync.Mutex
+	version       string
+	goos          string
+	goarch        string
+	healthStatus  int
+	healthBlock   <-chan struct{}
+	rejectUpdate  bool
+	blockUpdate   <-chan struct{}
+	updates       []string
+	updateDigests []string
+	healthCalls   int
 }
 
 func newAgentUpdatesFake(t *testing.T, pool *x509.CertPool, id, version, goos, goarch string) *agentUpdatesFake {
@@ -119,6 +120,7 @@ func newAgentUpdatesFake(t *testing.T, pool *x509.CertPool, id, version, goos, g
 		}
 		f.mu.Lock()
 		f.updates = append(f.updates, req.Version)
+		f.updateDigests = append(f.updateDigests, r.Header.Get(protocol.UpdateArchiveSHA256Header))
 		block := f.blockUpdate
 		reject := f.rejectUpdate
 		f.mu.Unlock()
@@ -170,6 +172,12 @@ func (f *agentUpdatesFake) updateVersions() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]string(nil), f.updates...)
+}
+
+func (f *agentUpdatesFake) updateArchiveDigests() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.updateDigests...)
 }
 
 func (f *agentUpdatesFake) healthCount() int {

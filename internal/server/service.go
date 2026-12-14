@@ -887,6 +887,14 @@ func (s *Server) updateAgent(ctx context.Context, agentID, targetVersion string)
 	if agent == nil {
 		return errNotFound
 	}
+	// Materialize the exact version before asking the Agent to download it.
+	// This runs under the caller's five-minute update budget and covers both
+	// single and batch updates.
+	if s.agentDistEnabled() {
+		if err := s.agentDistEnsure(ctx, targetVersion); err != nil {
+			return fmt.Errorf("prepare agent distribution for %s: %w", targetVersion, err)
+		}
+	}
 	u := agentEndpoint(agent.Address, agent.Port, protocol.AgentAPIPrefix+"/update")
 	body, err := encodeJSON(protocol.UpdateRequest{Version: targetVersion})
 	if err != nil {
@@ -897,6 +905,17 @@ func (s *Server) updateAgent(ctx context.Context, agentID, targetVersion string)
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// The expected archive digest travels only over this authenticated mTLS
+	// request, whose client certificate is the Server's unique ClientAuth
+	// identity. Ordinary Agent ServerAuth certificates cannot establish it, so
+	// a compromised Agent cannot forge the digest for another target.
+	if s.agentDistEnabled() {
+		digest, err := s.agentDistArchiveSHA256(targetVersion, agent.GOOS, agent.GOARCH)
+		if err != nil {
+			return fmt.Errorf("prepare agent distribution digest for %s: %w", targetVersion, err)
+		}
+		req.Header.Set(protocol.UpdateArchiveSHA256Header, digest)
+	}
 	client := s.agentHTTPClient(4 * time.Minute)
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)

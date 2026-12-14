@@ -65,6 +65,13 @@ type DeployResponse struct {
 
 // ---- Agent binary update (server -> agent) ----
 
+// UpdateArchiveSHA256Header is set by the Server on the authenticated mTLS
+// update request. Its value is the lowercase hex SHA-256 of the Agent release
+// archive for the target version and the Agent's GOOS/GOARCH. Old Agents
+// ignore it; new Agents require it before using Server distribution and verify
+// the downloaded archive end-to-end against it.
+const UpdateArchiveSHA256Header = "X-Oh-My-Acme-Archive-SHA256"
+
 // UpdateRequest deliberately contains only a target version. The Agent builds
 // repository URLs, asset names, executable paths and restart behavior itself.
 type UpdateRequest struct {

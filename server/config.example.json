@@ -7,5 +7,7 @@
   "pki_dir": ".oh-my-acme-server/pki",
   "log_dir": ".oh-my-acme-server/logs",
   "log_level": "debug",
-  "two_factor_encryption_key": ""
+  "two_factor_encryption_key": "",
+  "agent_dist_enabled": false,
+  "agent_dist_cache_dir": ""
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -52,7 +53,11 @@ func newInstallCommandTestServer(t *testing.T, host string) *Server {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return &Server{cfg: Config{ControlPort: 9444}, st: st, serverLeafFP: "SHA256:" + strings.Repeat("a", 64)}
+	return &Server{
+		cfg:          Config{ControlPort: 9444, AgentDistCacheDir: filepath.Join(t.TempDir(), "agent-dist")},
+		st:           st,
+		serverLeafFP: "SHA256:" + strings.Repeat("a", 64),
+	}
 }
 
 func TestAgentInstallCommandWithSudoOnlyDiffersByPrefix(t *testing.T) {

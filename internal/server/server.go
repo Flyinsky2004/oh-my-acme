@@ -47,7 +47,10 @@ func (s *Server) AgentInstallCommand(name, token string) string {
 // temporary directory and every quoted argument are identical in both
 // variants. A released server downloads the installer from its own immutable
 // GitHub Release and pins the Agent to the same version, avoiding protocol
-// drift. Development builds use main/latest.
+// drift. When optional Agent distribution is enabled, the installer and
+// checksums come from the control port instead and the bootstrap pins that
+// TLS key, so targets need no GitHub access. Development builds use
+// main/latest without a distribution URL.
 func (s *Server) AgentInstallCommandWithSudo(name, token string, includeSudo bool) string {
 	host := strings.TrimSpace(s.st.State().Config.ServerHost)
 	if host == "" {
@@ -63,37 +66,56 @@ func (s *Server) AgentInstallCommandWithSudo(name, token string, includeSudo boo
 	installerURL := "https://raw.githubusercontent.com/Flyinsky2004/oh-my-acme/main/agent/install.sh"
 	checksumURL := ""
 	versionArg := ""
+	distPin := ""
+	distArgs := ""
 	if Version != "" && Version != "dev" {
 		installerURL = fmt.Sprintf("https://github.com/Flyinsky2004/oh-my-acme/releases/download/%s/install-agent.sh", Version)
 		checksumURL = fmt.Sprintf("https://github.com/Flyinsky2004/oh-my-acme/releases/download/%s/checksums.txt", Version)
 		versionArg = " -version " + shellQuote(Version)
+		if s.agentDistEnabled() && s.serverSPKIPin != "" {
+			distBase := control + "/agent-dist/" + Version
+			installerURL = distBase + "/install-agent.sh"
+			checksumURL = distBase + "/checksums.txt"
+			distPin = s.serverSPKIPin
+			distArgs = " -dist-base " + shellQuote(distBase) + " -dist-pin " + shellQuote(s.serverSPKIPin)
+		}
 	}
 	// Elevate before creating or downloading the installer. A root-owned 0700
 	// directory prevents an unprivileged local user from replacing a downloaded
 	// script between verification and execution. Release checksums detect
 	// corruption; they are not signatures independent of the release account.
+	// The distribution mode receives its SPKI pin as $3: curl refuses any other
+	// control-port key and never follows redirects, so the remaining downloads
+	// stay inside the pinned origin.
 	bootstrap := `set -eu
 umask 077
 tmp=$(mktemp -d /tmp/oh-my-acme-agent.XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-curl --proto '=https' --proto-redir '=https' -fsSL -o "$tmp/install.sh" "$1"
+if [ -n "$3" ]; then
+  curl --proto '=https' --proto-redir '=https' --max-redirs 0 -k --pinnedpubkey "$3" -fsSL -o "$tmp/install.sh" "$1"
+  curl --proto '=https' --proto-redir '=https' --max-redirs 0 -k --pinnedpubkey "$3" -fsSL -o "$tmp/checksums.txt" "$2"
+else
+  curl --proto '=https' --proto-redir '=https' -fsSL -o "$tmp/install.sh" "$1"
+  if [ -n "$2" ]; then
+    curl --proto '=https' --proto-redir '=https' -fsSL -o "$tmp/checksums.txt" "$2"
+  fi
+fi
 if [ -n "$2" ]; then
-  curl --proto '=https' --proto-redir '=https' -fsSL -o "$tmp/checksums.txt" "$2"
   expected=$(awk '$2 == "install-agent.sh" {print $1}' "$tmp/checksums.txt")
   actual=$(sha256sum "$tmp/install.sh")
   actual=${actual%% *}
   [ "${#expected}" -eq 64 ] && [ "$expected" = "$actual" ] || { echo 'installer checksum mismatch' >&2; exit 1; }
 fi
-shift 2
+shift 3
 bash "$tmp/install.sh" "$@"`
 	elevation := "bash"
 	if includeSudo {
 		elevation = "sudo bash"
 	}
 	return fmt.Sprintf(
-		"%s -c %s oh-my-acme-install %s %s -server %s -token %s -ca-fingerprint %s -name %s -port 9123%s",
-		elevation, shellQuote(bootstrap), shellQuote(installerURL), shellQuote(checksumURL), shellQuote(control), shellQuote(token), shellQuote(s.serverLeafFP), shellQuote(name), versionArg,
+		"%s -c %s oh-my-acme-install %s %s %s -server %s -token %s -ca-fingerprint %s -name %s -port 9123%s%s",
+		elevation, shellQuote(bootstrap), shellQuote(installerURL), shellQuote(checksumURL), shellQuote(distPin), shellQuote(control), shellQuote(token), shellQuote(s.serverLeafFP), shellQuote(name), versionArg, distArgs,
 	)
 }
 
@@ -102,7 +124,8 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", "'\"'\"'") + "'"
 }
 
-// Version is set at build time via -ldflags.
+// Version is set at build time via -ldflags. Tests that change it must not use
+// t.Parallel, because distribution enablement and install commands read it.
 var Version = "dev"
 
 // ErrRestart asks main to exit with a non-zero code so systemd's fixed
@@ -143,6 +166,14 @@ type Server struct {
 	selfUpdateStatus domain.OperationStatus
 	selfUpdateTarget string
 	selfUpdateError  string
+
+	// serverSPKIPin pins the control-port TLS key for the curl bootstrap when
+	// the optional Agent distribution mode is enabled.
+	serverSPKIPin string
+
+	agentDistMu            sync.Mutex
+	agentDistFetches       map[string]*agentDistFetch
+	agentDistRouteFailures map[string]time.Time
 
 	deployTimeout time.Duration
 }
@@ -196,6 +227,21 @@ func New(cfg Config, log *slog.Logger, st *store.Store, ca *pki.CA, clientCert *
 	}
 	s.ensureDefaults()
 	s.tg = newTelegramController(s)
+	if s.cfg.AgentDistEnabled && stableReleaseTag(Version) && !s.agentDistRootTrusted() && s.log != nil {
+		s.log.Warn("agent distribution disabled: cache directory is not a private real directory", "path", s.agentDistRoot())
+	}
+	s.serverSPKIPin = spkiPin(serverIdentity.Cert)
+	if s.agentDistEnabled() {
+		// Warm the release cache in the background; installs and updates also
+		// ensure the exact version they need on demand.
+		s.Go(func(ctx context.Context) {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+			defer cancel()
+			if err := s.agentDistEnsure(ctx, Version); err != nil && s.log != nil {
+				s.log.Warn("agent distribution prefetch failed", "version", Version, "err", err)
+			}
+		})
+	}
 	return s, nil
 }
 

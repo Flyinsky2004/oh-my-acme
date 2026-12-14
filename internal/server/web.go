@@ -695,7 +695,7 @@ func (w *Web) handleDeployForm(rw http.ResponseWriter, r *http.Request) {
 		writeJSONErr(rw, http.StatusNotFound, "certificate not found")
 		return
 	}
-	row := makeCertificateRow(cert)
+	row := certificateRowWithCA(st, cert)
 	if !row.CanDeploy {
 		writeJSONErr(rw, http.StatusConflict, row.DeployDisabledReason)
 		return
@@ -1307,6 +1307,8 @@ type certificateRow struct {
 	RootDomain           string
 	IsIP                 bool
 	IssueConfirm         string
+	CanIssue             bool
+	IssueDisabledReason  string
 	IssueStatus          string
 	IssueStatusLabel     string
 	IssuedAt             string
@@ -1410,6 +1412,12 @@ type ipCertificateForm struct {
 	CAs      []caView
 	NoAgents bool
 	NoCAs    bool
+	// Issued means a version exists: the IP and target Agent are immutable.
+	Issued bool
+	// MissingTarget means the bound Agent was deleted. The form must show the
+	// original binding instead of silently selecting another Agent.
+	MissingTarget   bool
+	MissingTargetID string
 }
 
 // ipEligibleCAs lists CAs that may issue IP certificates: enabled entries
@@ -1467,8 +1475,13 @@ func (w *Web) ipCertificateForm(st domain.State, cert *domain.Certificate, prese
 		form.ACMEID = cert.ACMEID
 		form.KeyType = string(cert.KeyType)
 		form.Enabled = cert.Enabled
+		form.Issued = cert.Current != nil
 		if len(cert.TargetAgents) == 1 {
 			form.AgentID = cert.TargetAgents[0]
+		}
+		if form.AgentID == "" || st.Agents[form.AgentID] == nil {
+			form.MissingTarget = true
+			form.MissingTargetID = form.AgentID
 		}
 		return form
 	}
@@ -1523,6 +1536,7 @@ func makeCertificateRow(cert *domain.Certificate) certificateRow {
 		ID: cert.ID, RootDomain: cert.RootDomain,
 		IsIP:         cert.Kind == domain.CertificateKindIP,
 		IssueConfirm: fmt.Sprintf("警告：是否要对「%s」执行「签发证书」操作？", cert.RootDomain),
+		CanIssue:     true,
 		IssueStatus:  string(cert.IssueStatus), IssueStatusLabel: label,
 		IssuedAt: issuedAt, ExpiresAt: expiresAt, KeyType: string(cert.KeyType),
 		LastError: cert.LastError, DeployError: certificateDeployError(cert),

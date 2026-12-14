@@ -21,6 +21,9 @@ var (
 	errIPKindMismatch        = errors.New("证书类型不匹配，不能跨类型编辑")
 	errIPDeployTarget        = errors.New("IP 证书只能下发到绑定的唯一 Agent")
 	errIPDeployTargetMissing = errors.New("绑定的目标 Agent 已删除，无法下发；旧私钥不可重新绑定")
+	errIPAgentChanged        = errors.New("目标 Agent 的注册地址或端口已变化，已停止下发")
+	errIPVersionChanged      = errors.New("证书版本已变化，已停止下发旧版本")
+	errIPCertificateChanged  = errors.New("IP 证书地址或 SAN 已变化，已停止下发")
 	errIPTargetChanged       = errors.New("IP 证书目标在签发过程中发生变化，已放弃本次签发")
 )
 
@@ -235,18 +238,84 @@ func (s *Server) UpdateIPCertificate(id, ip, agentID, caID string, keyType domai
 	})
 }
 
-// validateIPDeployBinding re-checks that an IP certificate is still bound to
-// the same registered Agent. It runs before any private key leaves the Server.
-// Domain certificates are untouched by this helper.
-func validateIPDeployBinding(st domain.State, cert *domain.Certificate, agentID string) error {
-	if cert == nil || cert.Kind != domain.CertificateKindIP {
-		return nil
+// validateIPDeployTarget resolves and validates the single bound Agent from the
+// given state. A missing certificate, a non-IP certificate or a missing Agent
+// is always rejected: every caller only ever handles IP certificates, so a nil
+// or mismatched value is a real failure, never a reason to continue.
+func validateIPDeployTarget(st domain.State, cert *domain.Certificate) (domain.Agent, error) {
+	if cert == nil {
+		return domain.Agent{}, errIPDeployTargetMissing
 	}
-	if len(cert.TargetAgents) != 1 || cert.TargetAgents[0] != agentID {
+	if cert.Kind != domain.CertificateKindIP {
+		return domain.Agent{}, errIPKindMismatch
+	}
+	if len(cert.TargetAgents) != 1 {
+		return domain.Agent{}, errIPDeployTarget
+	}
+	agent := st.Agents[cert.TargetAgents[0]]
+	if err := validateIPAgentTarget(agent); err != nil {
+		return domain.Agent{}, errIPDeployTargetMissing
+	}
+	return *agent, nil
+}
+
+// validateIPDeployBinding re-checks that the certificate still exists, is an IP
+// certificate, is bound to expected.ID, and that the Agent's management
+// address and port still match the snapshot the request was built for. It runs
+// before any HTTP-01 material or private key reaches an Agent.
+func validateIPDeployBinding(st domain.State, cert *domain.Certificate, expected domain.Agent) error {
+	current, err := validateIPDeployTarget(st, cert)
+	if err != nil {
+		return err
+	}
+	if current.ID != expected.ID {
 		return errIPDeployTarget
 	}
-	if err := validateIPAgentTarget(st.Agents[agentID]); err != nil {
-		return errIPDeployTargetMissing
+	if current.Address != expected.Address || current.Port != expected.Port {
+		return errIPAgentChanged
+	}
+	return nil
+}
+
+// validateIPIssueBinding confirms the original issue-plan binding, Agent
+// management address/port and IP before a new version is published.
+func validateIPIssueBinding(st domain.State, cert *domain.Certificate, expected domain.Agent, expectedIP string) error {
+	if err := validateIPDeployBinding(st, cert, expected); err != nil {
+		return err
+	}
+	if cert.RootDomain != expectedIP {
+		return errIPCertificateChanged
+	}
+	normalized, err := domain.NormalizePublicIP(cert.RootDomain)
+	if err != nil || normalized != expectedIP {
+		return errIPCertificateChanged
+	}
+	if len(cert.SanDomains) != 1 || cert.SanDomains[0] != expectedIP {
+		return errIPCertificateChanged
+	}
+	return nil
+}
+
+// validateIPDeployRequest is the last check before a private key leaves the
+// Server. It re-reads the latest state and confirms the bound Agent and its
+// management address/port, the certificate IP, and that versionID is still the
+// certificate's current version.
+func validateIPDeployRequest(st domain.State, cert *domain.Certificate, expected domain.Agent, versionID, expectedIP string) error {
+	if err := validateIPDeployBinding(st, cert, expected); err != nil {
+		return err
+	}
+	if cert.Current == nil || cert.Current.ID != versionID {
+		return errIPVersionChanged
+	}
+	if cert.RootDomain != expectedIP {
+		return errIPCertificateChanged
+	}
+	normalized, err := domain.NormalizePublicIP(cert.RootDomain)
+	if err != nil || normalized != expectedIP {
+		return errIPCertificateChanged
+	}
+	if len(cert.SanDomains) != 1 || cert.SanDomains[0] != expectedIP {
+		return errIPCertificateChanged
 	}
 	return nil
 }

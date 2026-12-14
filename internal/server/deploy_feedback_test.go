@@ -274,14 +274,37 @@ func TestToastScriptHandlesSuccessAndErrorEventsWithTextContent(t *testing.T) {
 }
 
 func TestAgentPickerSubmitsEveryAgentInSelectedPanel(t *testing.T) {
-	body, err := fs.ReadFile(templatesFS, "web/templates/certificate_new.html")
+	// The picker logic lives in app.js now; the template only carries the
+	// hooks it binds to. Check both halves so moving the script cannot quietly
+	// drop the submit behaviour.
+	templateBody, err := fs.ReadFile(templatesFS, "web/templates/certificate_new.html")
 	if err != nil {
 		t.Fatal(err)
 	}
-	templateSource := string(body)
-	for _, want := range []string{"form.addEventListener('submit'", "right.options", "option.selected = true"} {
+	templateSource := string(templateBody)
+	for _, want := range []string{
+		`id="agent-picker"`,
+		`id="agents-available"`,
+		`id="agents-selected"`,
+		`name="agents"`,
+		`data-dir="right"`,
+		`data-dir="left"`,
+	} {
 		if !strings.Contains(templateSource, want) {
-			t.Errorf("certificate agent picker does not contain %q", want)
+			t.Errorf("certificate agent picker template is missing hook %q", want)
+		}
+	}
+	if strings.Contains(templateSource, "<script") {
+		t.Error("certificate form must not use inline script; picker logic lives in app.js")
+	}
+	scriptBody, err := fs.ReadFile(staticFS, "web/static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(scriptBody)
+	for _, want := range []string{"form.addEventListener(\"submit\"", "right.options", "option.selected = true"} {
+		if !strings.Contains(script, want) {
+			t.Errorf("app.js agent picker does not contain %q", want)
 		}
 	}
 }

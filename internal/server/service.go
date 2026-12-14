@@ -193,14 +193,8 @@ func (s *Server) StartIssue(certID, taskType string) (*domain.Task, bool, error)
 		if plan.Kind == domain.CertificateKindIP {
 			// Every successful IP issuance (manual or renewal) is deployed
 			// automatically to the single bound Agent. A failure to start the
-			// deploy is recorded and never reported as success.
-			started, err := s.StartDeploy(plan.CertID)
-			if err != nil {
-				s.issueLog(plan.CertID, "IP 证书签发成功，但自动下发未能开始: %s", err)
-				s.log.Error("auto-deploy after IP issue failed", "cert_id", plan.CertID, "err", err)
-			} else if !started {
-				s.issueLog(plan.CertID, "IP 证书签发成功；已有下发任务正在运行，未重复启动")
-			}
+			// deploy is recorded as a failed deploy, never reported as success.
+			s.autoDeployIPAfterIssue(plan)
 			return
 		}
 		if plan.TaskType == taskTypeRenew {
@@ -210,6 +204,68 @@ func (s *Server) StartIssue(certID, taskType string) (*domain.Task, bool, error)
 		}
 	})
 	return task, true, nil
+}
+
+// autoDeployIPAfterIssue starts the automatic deploy after a successful IP
+// issuance. A synchronous start failure is persisted as a failed deploy state
+// with a log entry; an already-running deploy is left to its owner.
+func (s *Server) autoDeployIPAfterIssue(plan issuePlan) {
+	started, err := s.StartDeploy(plan.CertID)
+	if err == nil {
+		if !started {
+			s.issueLog(plan.CertID, "IP 证书签发成功；已有下发任务正在运行，未重复启动")
+		}
+		return
+	}
+	message := "IP 证书签发成功，但自动下发未能开始: " + err.Error()
+	s.issueLog(plan.CertID, "%s", message)
+	if s.log != nil {
+		s.log.Error("auto-deploy after IP issue failed", "cert_id", plan.CertID, "err", err)
+	}
+	s.markIPAutoDeployFailed(plan.CertID, plan.HTTP01Agent.ID, message)
+}
+
+// markIPAutoDeployFailed persists a failed deploy state for an IP certificate
+// whose automatic deploy could not start. A per-Agent row is written only
+// while the bound Agent still exists, so a deleted target is never revived.
+func (s *Server) markIPAutoDeployFailed(certID, agentID, message string) {
+	now := time.Now()
+	recorded := false
+	_ = s.st.WithState(true, func(st *domain.State) error {
+		cert := st.Certificates[certID]
+		if cert == nil || cert.Kind != domain.CertificateKindIP {
+			return nil
+		}
+		cert.DeployStatus = domain.StatusFailed
+		if len(cert.TargetAgents) != 1 || cert.TargetAgents[0] != agentID || st.Agents[agentID] == nil {
+			return nil
+		}
+		if cert.Deploys == nil {
+			cert.Deploys = map[string]*domain.AgentDeployState{}
+		}
+		d := cert.Deploys[agentID]
+		if d == nil {
+			d = &domain.AgentDeployState{AgentID: agentID}
+			cert.Deploys[agentID] = d
+		}
+		if cert.Current != nil {
+			d.VersionID = cert.Current.ID
+		}
+		d.Status = domain.StatusFailed
+		d.Error = message
+		d.LastLog = message
+		d.LastAttemptAt = now
+		d.RetryCount++
+		recorded = true
+		return nil
+	})
+	if !recorded {
+		return
+	}
+	header := fmt.Sprintf("[%s] cert=%s agent=%s success=false auto-deploy-start\n", now.Format("15:04:05"), certID, agentID)
+	if err := s.st.WriteAgentDeployLog(certID, agentID, header+message+"\n"); err != nil && s.log != nil {
+		s.log.Warn("write agent deploy log failed", "cert_id", certID, "agent_id", agentID, "err", err)
+	}
 }
 
 func (s *Server) claimIssue(certID, taskType string) (issuePlan, *domain.Task, bool, error) {
@@ -321,22 +377,46 @@ func (s *Server) runIssue(ctx context.Context, plan issuePlan) error {
 	if err != nil {
 		return err
 	}
+	if err := s.commitIssuedVersion(plan, v); err != nil {
+		return err
+	}
+	s.issueLog(plan.CertID, "证书签发成功")
+	s.issueLog(plan.CertID, "证书到期时间: %s", res.ExpiresAt.Format(time.RFC3339))
+	s.issueLog(plan.CertID, "签发任务完成")
+	return nil
+}
+
+// commitIssuedVersion publishes a freshly issued version. For IP certificates
+// it re-checks the original binding, the Agent's management address/port and
+// the certificate IP inside the transaction, and clears the previous deploy
+// status so a stale success cannot describe the new version.
+func (s *Server) commitIssuedVersion(plan issuePlan, v domain.CertificateVersion) error {
 	var oldID string
-	err = s.st.WithState(true, func(st *domain.State) error {
+	err := s.st.WithState(true, func(st *domain.State) error {
 		cert := st.Certificates[plan.CertID]
-		if cert == nil {
-			if plan.Kind == domain.CertificateKindIP {
-				return errIPTargetChanged
-			}
-			return errNotFound
-		}
 		if plan.Kind == domain.CertificateKindIP {
-			// Re-check the binding inside the publish transaction: an Agent
-			// deletion or concurrent edit during issuance must never leave a
-			// version bound to a different target.
-			if err := validateIPDeployBinding(*st, cert, plan.HTTP01Agent.ID); err != nil {
+			if err := validateIPIssueBinding(*st, cert, plan.HTTP01Agent, plan.IPAddress); err != nil {
 				return fmt.Errorf("%w: %v", errIPTargetChanged, err)
 			}
+			if cert.Current != nil {
+				oldID = cert.Current.ID
+			}
+			cert.Current = &v
+			cert.IssueStatus = domain.StatusSuccess
+			cert.LastError = ""
+			cert.Deploys = map[string]*domain.AgentDeployState{}
+			// A new version has not been deployed yet. Keeping the previous
+			// success/failure status would wrongly describe this version.
+			cert.DeployStatus = domain.StatusPending
+			if task := st.Tasks[plan.TaskID]; task != nil {
+				task.Status = domain.StatusSuccess
+				task.FinishedAt = time.Now()
+				task.Error = ""
+			}
+			return nil
+		}
+		if cert == nil {
+			return errNotFound
 		}
 		if cert.Current != nil {
 			oldID = cert.Current.ID
@@ -354,17 +434,14 @@ func (s *Server) runIssue(ctx context.Context, plan issuePlan) error {
 	})
 	if err != nil {
 		if plan.Kind == domain.CertificateKindIP && errors.Is(err, errIPTargetChanged) {
-			// Do not leave the unbound private key on disk.
-			_ = s.st.RemoveCertVersion(plan.CertID, versionID)
+			// Do not leave an unbound private key on disk.
+			_ = s.st.RemoveCertVersion(plan.CertID, v.ID)
 		}
 		return err
 	}
-	if oldID != "" && oldID != versionID {
+	if oldID != "" && oldID != v.ID {
 		_ = s.st.RemoveCertVersion(plan.CertID, oldID)
 	}
-	s.issueLog(plan.CertID, "证书签发成功")
-	s.issueLog(plan.CertID, "证书到期时间: %s", res.ExpiresAt.Format(time.RFC3339))
-	s.issueLog(plan.CertID, "签发任务完成")
 	return nil
 }
 
@@ -475,11 +552,9 @@ func (s *Server) startDeploy(certID string, selected []string) (bool, error) {
 			return errNoTargetAgents
 		}
 		if cert.Kind == domain.CertificateKindIP {
-			// The single bound Agent is the only legal deploy target.
-			if len(cert.TargetAgents) != 1 {
-				return errIPDeployTarget
-			}
-			if err := validateIPDeployBinding(*st, cert, cert.TargetAgents[0]); err != nil {
+			// The single bound Agent is the only legal deploy target. A missing
+			// or mismatched certificate/Agent is rejected, never ignored.
+			if _, err := validateIPDeployTarget(*st, cert); err != nil {
 				return err
 			}
 		}
@@ -562,7 +637,7 @@ func (s *Server) DeployCert(ctx context.Context, certID, agentID string) error {
 		return err
 	}
 	if cert.Kind == domain.CertificateKindIP {
-		if err := validateIPDeployBinding(st, cert, agentID); err != nil {
+		if err := validateIPDeployBinding(st, cert, *agent); err != nil {
 			s.recordDeploy(certID, agentID, false, cert.Current.ID, "", err.Error(), err.Error())
 			return err
 		}
@@ -574,9 +649,10 @@ func (s *Server) DeployCert(ctx context.Context, certID, agentID string) error {
 	}
 	if cert.Kind == domain.CertificateKindIP {
 		// Final check against the latest state, immediately before the private
-		// key leaves the Server.
+		// key leaves the Server: bound Agent, management address/port,
+		// certificate IP and the currently published version must all match.
 		latest := s.st.State()
-		if err := validateIPDeployBinding(latest, latest.Certificates[certID], agentID); err != nil {
+		if err := validateIPDeployRequest(latest, latest.Certificates[certID], *agent, cert.Current.ID, cert.RootDomain); err != nil {
 			s.recordDeploy(certID, agentID, false, cert.Current.ID, "", err.Error(), err.Error())
 			return err
 		}
@@ -614,10 +690,7 @@ func (s *Server) DeployAll(ctx context.Context, certID string) error {
 		return errNotFound
 	}
 	if cert.Kind == domain.CertificateKindIP {
-		if len(cert.TargetAgents) != 1 {
-			return errIPDeployTarget
-		}
-		if err := validateIPDeployBinding(st, cert, cert.TargetAgents[0]); err != nil {
+		if _, err := validateIPDeployTarget(st, cert); err != nil {
 			return err
 		}
 	}

@@ -42,6 +42,8 @@
       <button type="button" disabled>{{template "icon-refresh"}}签发中</button>
     {{else if .Deploying}}
       <button type="button" disabled>{{template "icon-refresh"}}下发中</button>
+    {{else if not .CanIssue}}
+      <button type="button" disabled title="{{.IssueDisabledReason}}" aria-label="签发不可用：{{.IssueDisabledReason}}">{{template "icon-issue"}}签发</button>
     {{else}}
       <button type="button" hx-post="/certificates/{{.ID}}/issue" hx-target="#cert-{{.ID}}" hx-swap="outerHTML" hx-confirm="{{.IssueConfirm}}">{{template "icon-issue"}}签发</button>
     {{end}}
@@ -57,7 +59,7 @@
 
 {{define "certificates"}}
 <header class="page-header">
-  <div><p class="page-eyebrow">证书生命周期</p><h1>证书</h1><p class="page-description">签发通配符证书并将最新版本下发到目标 Agent。</p></div>
+  <div><p class="page-eyebrow">证书生命周期</p><h1>证书</h1><p class="page-description">签发域名（通配符）或公网 IP 证书，并将最新版本下发到目标 Agent。IP 证书使用 Let's Encrypt 短期配置，签发成功后自动下发；staging 证书不受浏览器信任。</p></div>
   <a class="button" href="/certificates/new">{{template "icon-plus"}}新建证书</a>
 </header>
 

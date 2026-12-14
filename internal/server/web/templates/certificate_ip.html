@@ -10,6 +10,7 @@
 
 {{if .NoCAs}}<div class="glass-panel" role="alert"><p class="err">没有可用于 IP 证书的 CA。请先在设置中启用 Let's Encrypt 生产或 staging 目录（按完整 Directory URL 匹配）后重试。</p></div>{{end}}
 {{if .NoAgents}}<div class="glass-panel" role="alert"><p class="err">还没有已注册 Agent。请先在 <a href="/agents">Agent 页面</a> 生成安装命令并完成注册，然后返回这里申请 IP 证书。</p></div>{{end}}
+{{if .MissingTarget}}<div class="glass-panel" role="alert"><p class="err">绑定的 Agent{{if .MissingTargetID}}（ID：{{.MissingTargetID}}）{{end}}已删除或不存在。该证书已无法签发或下发，旧私钥也不会重新绑定到其他机器；请新建 IP 证书并绑定现有 Agent。</p></div>{{end}}
 
 {{if .Edit}}
 <form class="glass-panel section-stack" method="post" action="/certificates/{{.ID}}" data-ip-form data-ip-edit="true">
@@ -21,16 +22,21 @@
   <div class="field-grid">
     <div class="field field-full">
       <label class="field-label" for="ip-agent">Agent（唯一目标）</label>
-      <select id="ip-agent" name="agent_id" data-ip-agent aria-describedby="ip-agent-hint" required>
+      <select id="ip-agent" name="agent_id" data-ip-agent aria-describedby="ip-agent-hint" required {{if .Issued}}disabled{{end}}>
+        {{if .MissingTarget}}
+        <option value="{{.AgentID}}" disabled selected>原绑定 Agent 已删除{{if .MissingTargetID}}（{{.MissingTargetID}}）{{end}}</option>
+        {{else}}
         <option value="" disabled {{if not .AgentID}}selected{{end}}>请选择 Agent</option>
+        {{end}}
         {{range .Agents}}<option value="{{.ID}}" data-address="{{.Address}}" {{if eq $.AgentID .ID}}selected{{end}}>{{.Name}} ({{.Address}})</option>{{end}}
       </select>
-      <span class="hint" id="ip-agent-hint">IP 证书只绑定这一台 Agent。该 Agent 需要启用 http01_webroot，并由 Nginx 在 TCP 80 端口提供验证文件。</span>
+      {{if .Issued}}<input type="hidden" name="agent_id" value="{{.AgentID}}">{{end}}
+      <span class="hint" id="ip-agent-hint">{{if .Issued}}已签发：为避免旧私钥错发，公网 IP 与目标 Agent 不可修改；如需更换请新建证书。{{else if .MissingTarget}}原绑定 Agent 已删除，页面不会自动改选其他 Agent。尚未签发的证书可手动改选现有 Agent 后保存；已签发的证书请新建。{{else}}IP 证书只绑定这一台 Agent。该 Agent 需要启用 http01_webroot，并由 Nginx 在 TCP 80 端口提供验证文件。{{end}}</span>
     </div>
     <div class="field field-full">
       <label class="field-label" for="ip-address">公网 IP</label>
-      <input id="ip-address" name="ip" value="{{.IP}}" placeholder="公网 IPv4 或 IPv6 地址" data-ip-input aria-describedby="ip-address-hint" required autocomplete="off">
-      <span class="hint" id="ip-address-hint">默认带入 Agent 的注册来源地址，可手动修改。只接受规范的公网单播地址；实际公网可达性由 CA 验证，Server 不按此地址发起管理请求。</span>
+      <input id="ip-address" name="ip" value="{{.IP}}" placeholder="公网 IPv4 或 IPv6 地址" data-ip-input aria-describedby="ip-address-hint" required autocomplete="off" {{if .Issued}}readonly{{end}}>
+      <span class="hint" id="ip-address-hint">{{if .Issued}}已签发：公网 IP 不可修改，需更换请新建证书。{{else}}默认带入 Agent 的注册来源地址，可手动修改。只接受规范的公网单播地址；实际公网可达性由 CA 验证，Server 不按此地址发起管理请求。{{end}}</span>
     </div>
     <div class="field">
       <label class="field-label" for="ip-acme-id">ACME CA</label>
